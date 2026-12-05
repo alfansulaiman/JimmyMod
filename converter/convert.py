@@ -1058,7 +1058,7 @@ def convert_pair(dump, cache, ms, ps, log):
         hlsl_path = os.path.join(cache, f"{pair}.vs10.hlsl")
         with open(hlsl_path, "w") as f:
             f.write(gen_vs(meta, outputs, ps_inputs))
-        run([DXC, "-nologo", "-T", "vs_6_5", "-E", "main", "-O3", hlsl_path, "-Fo", tmp]))
+        run([DXC, "-nologo", "-T", "vs_6_5", "-E", "main", "-O3", hlsl_path, "-Fo", tmp])
         if ps_ll is not None:
             problems = check_linkage(disassemble(tmp), ps_ll)
             if problems:
