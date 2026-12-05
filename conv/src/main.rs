@@ -116,7 +116,7 @@ fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir:
         let hlsl_path = cache.join(format!("{pair}.vs10.hlsl"));
         let hlsl = ir::gen_vs(&meta, &outputs, ps_inputs.as_deref())?;
         write(&hlsl_path, &hlsl)?;
-        let vs = dxc.compile(&hlsl, &hlsl_path.to_string_lossy(), "vs_6_6", &["-O3"])
+        let vs = dxc.compile(&hlsl, &hlsl_path.to_string_lossy(), "vs_6_5", &["-O3"])
             .map_err(|e| ConvertError(format!("dxc failed:\n{e}")))?;
         if let Some(ps_ll) = &ps_ll {
             let problems = ir::check_linkage(&disassemble(dxc, &vs)?, ps_ll);
