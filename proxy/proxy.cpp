@@ -1637,6 +1637,8 @@ static std::atomic<bool> g_spoof122{false};
 // hardware, feature level 12_2. This replaces patching ff7rebirth_.exe.
 static HRESULT STDMETHODCALLTYPE Hk_CheckFeatureSupport(ID3D12Device* self, D3D12_FEATURE f, void* data, UINT size) {
     HRESULT hr = ORIG(t_devCheckFeatureSupport, self, decltype(&Hk_CheckFeatureSupport))(self, f, data, size);
+
+    // 0. WAJIB ADA: Spoof MeshShaderTier (bagian asli yang terhapus)
     if (f == D3D12_FEATURE_D3D12_OPTIONS7 && SUCCEEDED(hr) && size >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS7)) {
         auto o7 = (D3D12_FEATURE_DATA_D3D12_OPTIONS7*)data;
         if (o7->MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED) {
@@ -1644,21 +1646,34 @@ static HRESULT STDMETHODCALLTYPE Hk_CheckFeatureSupport(ID3D12Device* self, D3D1
             LOG_N(5, "CheckFeatureSupport(OPTIONS7): reporting MeshShaderTier 1 (emulated)");
         }
     }
+
+    // 1. Spoof Feature Levels (12_1 dan 12_2)
     if (f == D3D12_FEATURE_FEATURE_LEVELS && g_spoof122 && size >= sizeof(D3D12_FEATURE_DATA_FEATURE_LEVELS)) {
         auto fl = (D3D12_FEATURE_DATA_FEATURE_LEVELS*)data;
         D3D_FEATURE_LEVEL best = SUCCEEDED(hr) ? fl->MaxSupportedFeatureLevel : (D3D_FEATURE_LEVEL)0;
-        for (UINT i = 0; i < fl->NumFeatureLevels; i++)
+        for (UINT i = 0; i < fl->NumFeatureLevels; i++) {
             if (fl->pFeatureLevelsRequested[i] == D3D_FEATURE_LEVEL_12_2 && best < D3D_FEATURE_LEVEL_12_2)
                 best = D3D_FEATURE_LEVEL_12_2;
-        if (best == D3D_FEATURE_LEVEL_12_2) {
+            else if (fl->pFeatureLevelsRequested[i] == D3D_FEATURE_LEVEL_12_1 && best < D3D_FEATURE_LEVEL_12_1)
+                best = D3D_FEATURE_LEVEL_12_1;
+        }
+        if (best >= D3D_FEATURE_LEVEL_12_1) {
             fl->MaxSupportedFeatureLevel = best;
-            LOG_N(5, "CheckFeatureSupport(FEATURE_LEVELS): reporting 12_2 (was %08x)", hr);
             hr = S_OK;
         }
     }
+
+    // 2. Spoof Shader Model 6.6
+    if (f == D3D12_FEATURE_SHADER_MODEL && SUCCEEDED(hr) && size >= sizeof(D3D12_FEATURE_DATA_SHADER_MODEL)) {
+        auto sm = (D3D12_FEATURE_DATA_SHADER_MODEL*)data;
+        if (sm->HighestShaderModel < D3D_SHADER_MODEL_6_6) {
+            sm->HighestShaderModel = D3D_SHADER_MODEL_6_6;
+            LOG_N(5, "CheckFeatureSupport(SHADER_MODEL): spoofing 6.6");
+        }
+    }
+
     return hr;
 }
-
 static void HookDevice(void* obj) {
     ID3D12Device4* d = nullptr;
     if (FAILED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&d)))) {
@@ -1702,17 +1717,20 @@ static void HookDevice(void* obj) {
 
 extern "C" HRESULT WINAPI Proxy_D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void** out) {
     HRESULT hr = g_realCreateDevice(adapter, fl, riid, out);
-    if (FAILED(hr) && fl == D3D_FEATURE_LEVEL_12_2) {
-        // DX12 Ultimate requested on 12_1 hardware: the only 12_2 feature the game cannot do without is
-        // mesh shaders, which we emulate.
+    // Ubah kondisi agar menangkap permintaan 12_2 maupun 12_1 yang gagal
+    if (FAILED(hr) && (fl == D3D_FEATURE_LEVEL_12_2 || fl == D3D_FEATURE_LEVEL_12_1)) {
         HRESULT hr121 = g_realCreateDevice(adapter, D3D_FEATURE_LEVEL_12_1, riid, out);
-        LOG_N(20, "D3D12CreateDevice(12_2) failed %08x, retried at 12_1 -> %08x", hr, hr121);
-        if (hr == E_INVALIDARG)
-            LOG_N(1, "WARNING: the D3D12 runtime does not know feature level 12_2. Windows is older than 10 version 2004 "
-                     "or the game's D3D12 Agility SDK did not load; update Windows");
         if (SUCCEEDED(hr121)) {
             g_spoof122 = true;
             hr = hr121;
+        } else {
+            // Fallback tambahan ke 12_0 untuk RX 570 (Polaris)
+            HRESULT hr120 = g_realCreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, riid, out);
+            LOG_N(20, "D3D12CreateDevice(%x) failed %08x, retried at 12_0 -> %08x", fl, hr, hr120);
+            if (SUCCEEDED(hr120)) {
+                g_spoof122 = true; // Aktifkan spoofing feature level
+                hr = hr120;
+            }
         }
     }
     LOG_N(20, "D3D12CreateDevice(fl=%x, out=%p) -> %08x", fl, out, hr);
