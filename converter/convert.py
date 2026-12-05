@@ -325,8 +325,8 @@ def convert_ms(ms_ll, ps_inputs, index_only=False):
     kind, smaj, smin = shader_kind(mod)
     if kind != "ms":
         raise ConvertError(f"not a mesh shader ({kind})")
-    if (smaj, smin) < (6, 6):
-        raise ConvertError("mesh shaders below SM 6.6 not supported yet")
+    if (smaj, smin) < (6, 5):
+        raise ConvertError("mesh shaders below SM 6.5 not supported yet")
     for bad in ("getMeshPayload", "storePrimitiveOutput"):
         if f"@dx.op.{bad}" in ms_ll:
             raise ConvertError(f"unsupported op {bad}")
@@ -370,7 +370,7 @@ def convert_ms(ms_ll, ps_inputs, index_only=False):
 
     # Metadata: shader model, entry (no signatures, no MS state), resources (+UAV, +CBV).
     sm_id = md_ref(mod.named_md("dx.shaderModel"))
-    mod.set_md(sm_id, f'!{{!"cs", i32 {smaj}, i32 {smin}}}')
+    mod.set_md(sm_id, f'!{{!"cs", i32 {smaj}, i32 5}}')
     props_id = mod.add_md("!{" + ", ".join(new_props) + "}")
 
     ensure_type(mod, "%struct.RWByteAddressBuffer", "{ i32 }")
@@ -728,7 +728,7 @@ def convert_ms_to_vs(ms_ll):
     new_props = ["i32 0", f"i64 {flags | 0x10}"] + new_props
 
     sm_id = md_ref(mod.named_md("dx.shaderModel"))
-    mod.set_md(sm_id, f'!{{!"vs", i32 {smaj}, i32 {smin}}}')
+    mod.set_md(sm_id, f'!{{!"vs", i32 {smaj}, i32 5}}')
     mask = mod.add_md("!{i32 3, i32 1}")
     semidx = mod.add_md("!{i32 0}")
     vid = mod.add_md(f'!{{i32 0, !"SV_VertexID", i8 5, i8 1, !{semidx}, i8 0, i32 1, i8 1, i32 0, i8 0, !{mask}}}')
@@ -954,52 +954,50 @@ LOWER16_LOADS = ("bufferLoad", "textureLoad", "sample", "sampleLevel", "sampleGr
 
 
 def lower_native16(ll):
-    """Rewrite the native 16-bit forms the game's mesh shaders use so they run without native 16-bit support:
-    16-bit-float loads from typed resources (Buffer<half>, textures) become 32-bit loads (the hardware converts
-    the stored format, so values are identical) and their `fpext half -> float` become plain moves. Anything
-    else 16-bit raises ConvertError. Returns ll unchanged when the shader has no 16-bit types."""
-    if not re.search(r"\bhalf\b|\bi16\b", ll):
-        return ll
     mod = Module(ll)
     eid, eitems, _ = entry_info(mod)
-    lines = []
-    for ln in mod.lines:
-        if ln.startswith("%dx.types.ResRet.f16 = type") or re.match(r"^declare .*@dx\.op\.\w+\.f16\(", ln):
-            continue  # replaced by the f32 forms below
-        m = re.match(r"^(\s*%[\w.]+) = fpext half (%[\w.]+) to float(.*)$", ln)
-        if m:
-            ln = f"{m.group(1)} = fmul float {m.group(2)}, 1.000000e+00{m.group(3)}"
-        else:
-            ln = re.sub(r"@dx\.op\.(" + "|".join(LOWER16_LOADS) + r")\.f16\(", r"@dx.op.\1.f32(", ln)
-            ln = ln.replace("%dx.types.ResRet.f16", "%dx.types.ResRet.f32")
-            # Typed resource element type F16 (8) -> F32 (9) in handle annotations: props word 1, low byte.
-            ln = re.sub(r"%dx\.types\.ResourceProperties \{ i32 (\d+), i32 (\d+) \}",
-                        lambda mm: "%dx.types.ResourceProperties { i32 " + mm.group(1) + ", i32 " +
-                        str(int(mm.group(2)) + 1 if int(mm.group(2)) & 0xff == 8 else int(mm.group(2))) + " }", ln)
-            # Resource struct type bodies: <N x half> / half -> float (the type names keep "half").
-            m = re.match(r'^(%"?class\.[^=]+ = type )(.*)$', ln)
+    if re.search(r"\bhalf\b|\bi16\b", ll):
+        lines = []
+        for ln in mod.lines:
+            if ln.startswith("%dx.types.ResRet.f16 = type") or re.match(r"^declare .*@dx\.op\.\w+\.f16\(", ln):
+                continue  # replaced by the f32 forms below
+            m = re.match(r"^(\s*%[\w.]+) = fpext half (%[\w.]+) to float(.*)$", ln)
             if m:
-                ln = m.group(1) + re.sub(r"\bhalf\b", "float", m.group(2))
-        lines.append(ln)
-    mod.lines = lines
-    mod.md = {}
-    for ln in mod.lines:
-        m = re.match(r"^!(\d+) = (.*)$", ln)
-        if m:
-            mod.md[int(m.group(1))] = m.group(2)
-    # Resource metadata: element type tag {0, 8 (F16)} -> {0, 9 (F32)} on SRV/UAV entries.
-    for i, body in list(mod.md.items()):
-        m = re.match(r"^!\{i32 \d+, .*, !(\d+)\}$", body)
-        if m and "undef" in body and mod.md.get(int(m.group(1))) == "!{i32 0, i32 8}":
-            new = mod.add_md("!{i32 0, i32 9}")
-            mod.set_md(i, body[:body.rfind("!")] + f"!{new}}}")
-    # Shader flags: no longer uses native low precision (0x20).
-    props = md_items(mod.md[md_ref(eitems[4])])
-    for k in range(0, len(props) - 1, 2):
-        if int_val(props[k]) == 0:
-            props[k + 1] = f"i64 {int_val(props[k + 1]) & ~0x20}"
-    mod.set_md(md_ref(eitems[4]), "!{" + ", ".join(props) + "}")
-    ensure_type(mod, "%dx.types.ResRet.f32", "{ float, float, float, float, i32 }")
+                ln = f"{m.group(1)} = fmul float {m.group(2)}, 1.000000e+00{m.group(3)}"
+            else:
+                ln = re.sub(r"@dx\.op\.(" + "|".join(LOWER16_LOADS) + r")\.f16\(", r"@dx.op.\1.f32(", ln)
+                ln = ln.replace("%dx.types.ResRet.f16", "%dx.types.ResRet.f32")
+                ln = re.sub(r"%dx\.types\.ResourceProperties \{ i32 (\d+), i32 (\d+) \}",
+                            lambda mm: "%dx.types.ResourceProperties { i32 " + mm.group(1) + ", i32 " +
+                            str(int(mm.group(2)) + 1 if int(mm.group(2)) & 0xff == 8 else int(mm.group(2))) + " }", ln)
+                m = re.match(r'^(%"?class\.[^=]+ = type )(.*)$', ln)
+                if m:
+                    ln = m.group(1) + re.sub(r"\bhalf\b", "float", m.group(2))
+            lines.append(ln)
+        mod.lines = lines
+        mod.md = {}
+        for ln in mod.lines:
+            m = re.match(r"^!(\d+) = (.*)$", ln)
+            if m:
+                mod.md[int(m.group(1))] = m.group(2)
+        for i, body in list(mod.md.items()):
+            m = re.match(r"^!\{i32 \d+, .*, !(\d+)\}$", body)
+            if m and "undef" in body and mod.md.get(int(m.group(1))) == "!{i32 0, i32 8}":
+                new = mod.add_md("!{i32 0, i32 9}")
+                mod.set_md(i, body[:body.rfind("!")] + f"!{new}}}")
+        props = md_items(mod.md[md_ref(eitems[4])])
+        for k in range(0, len(props) - 1, 2):
+            if int_val(props[k]) == 0:
+                props[k + 1] = f"i64 {int_val(props[k + 1]) & ~0x20}"
+        mod.set_md(md_ref(eitems[4]), "!{" + ", ".join(props) + "}")
+        ensure_type(mod, "%dx.types.ResRet.f32", "{ float, float, float, float, i32 }")
+
+    # Turunkan Shader Model 6.6 -> 6.5 untuk semua shader yang lewat sini
+    sm_node = mod.named_md("dx.shaderModel")
+    if sm_node:
+        sm_id = md_ref(sm_node)
+        mod.set_md(sm_id, re.sub(r'i32 6, i32 6\}', 'i32 6, i32 5}', mod.md[sm_id]))
+
     text = mod.text()
     for op in sorted(set(re.findall(r"@dx\.op\.(\w+)\.f32\(", text))):
         if op in LOWER16_LOADS and not re.search(rf"^declare .*@dx\.op\.{op}\.f32\(", text, re.M):
@@ -1060,7 +1058,7 @@ def convert_pair(dump, cache, ms, ps, log):
         hlsl_path = os.path.join(cache, f"{pair}.vs10.hlsl")
         with open(hlsl_path, "w") as f:
             f.write(gen_vs(meta, outputs, ps_inputs))
-        run([DXC, "-nologo", "-T", "vs_6_6", "-E", "main", "-O3", hlsl_path, "-Fo", tmp])
+        run([DXC, "-nologo", "-T", "vs_6_5", "-E", "main", "-O3", hlsl_path, "-Fo", tmp]))
         if ps_ll is not None:
             problems = check_linkage(disassemble(tmp), ps_ll)
             if problems:
