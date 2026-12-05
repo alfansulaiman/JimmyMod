@@ -1,0 +1,26 @@
+name: Build FF7R Mesh Shaderless Patch
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build patch package
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File build.ps1
+
+      - name: Upload release zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FF7R-Mesh-Shaderless-patch-RX570
+          path: dist/*.zip
+          if-no-files-found: error
