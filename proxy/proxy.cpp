@@ -604,7 +604,26 @@ static std::atomic<int> g_native16{-1};       // device support (-1 unknown)
 static std::mutex g_lower16Mu;
 
 static bool Needs16(const D3D12_SHADER_BYTECODE* bc) {
-    return bc && bc->pShaderBytecode && bc->BytecodeLength && (ShaderFeatureFlags(*bc) & kNeedsNative16);
+    if (!bc || !bc->pShaderBytecode || bc->BytecodeLength < 32) return false;
+    if (ShaderFeatureFlags(*bc) & kNeedsNative16) return true;
+
+    // Cek juga apakah shader adalah SM 6.6+ di dalam chunk DXIL (agar diturunkan ke SM 6.5)
+    const auto* b = static_cast<const uint8_t*>(bc->pShaderBytecode);
+    uint32_t parts = *reinterpret_cast<const uint32_t*>(b + 28);
+    if (32 + parts * 4 <= bc->BytecodeLength) {
+        const auto* offs = reinterpret_cast<const uint32_t*>(b + 32);
+        for (uint32_t i = 0; i < parts; ++i) {
+            uint32_t off = offs[i];
+            if (off + 16 <= bc->BytecodeLength && memcmp(b + off, "DXIL", 4) == 0) {
+                // Header DXIL part: [4cc 'DXIL'][partSize][programVersion (minor:8, major:8, type:16)]
+                uint32_t progVer = *reinterpret_cast<const uint32_t*>(b + off + 8);
+                uint32_t major = (progVer >> 8) & 0xFF;
+                uint32_t minor = progVer & 0xFF;
+                if (major > 6 || (major == 6 && minor >= 6)) return true;
+            }
+        }
+    }
+    return false;
 }
 
 static bool Lower16(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
