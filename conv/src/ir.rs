@@ -427,8 +427,8 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
     if kind != "ms" {
         bail!("not a mesh shader ({kind})");
     }
-    if (smaj, smin) < (6, 6) {
-        bail!("mesh shaders below SM 6.6 not supported yet");
+    if (smaj, smin) < (6, 5) {
+        bail!("mesh shaders below SM 6.5 not supported yet");
     }
     for bad in ["getMeshPayload", "storePrimitiveOutput"] {
         if ms_ll.contains(&format!("@dx.op.{bad}")) {
@@ -476,7 +476,7 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
 
     // Metadata: shader model, entry (no signatures, no MS state), resources (+UAV, +CBV).
     let sm_id = md_ref(&m.named_md("dx.shaderModel").unwrap()).unwrap();
-    m.set_md(sm_id, &format!("!{{!\"cs\", i32 {smaj}, i32 {smin}}}"))?;
+    m.set_md(sm_id, &format!("!{{!\"cs\", i32 {smaj}, i32 5}}"))?;
     let props_id = m.add_md(&format!("!{{{}}}", new_props.join(", ")));
 
     ensure_type(&mut m, "%struct.RWByteAddressBuffer", "{ i32 }");
@@ -898,7 +898,7 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
     let new_props = np;
 
     let sm_id = md_ref(&m.named_md("dx.shaderModel").unwrap()).unwrap();
-    m.set_md(sm_id, &format!("!{{!\"vs\", i32 {smaj}, i32 {smin}}}"))?;
+    m.set_md(sm_id, &format!("!{{!\"vs\", i32 {smaj}, i32 5}}"))?;
     let mask = m.add_md("!{i32 3, i32 1}");
     let semidx = m.add_md("!{i32 0}");
     let vid = m.add_md(&format!("!{{i32 0, !\"SV_VertexID\", i8 5, i8 1, !{semidx}, i8 0, i32 1, i8 1, i32 0, i8 0, !{mask}}}"));
@@ -1165,64 +1165,71 @@ const LOWER16_LOADS: [&str; 10] = ["bufferLoad", "textureLoad", "sample", "sampl
 /// 16-bit-float loads from typed resources become 32-bit loads (see convert.py lower_native16). Anything else
 /// 16-bit is an error. Returns ll unchanged when the shader has no 16-bit types.
 pub fn lower_native16(ll: &str) -> R<String> {
-    if !re!(r"\bhalf\b|\bi16\b").is_match(ll) {
-        return Ok(ll.to_string());
-    }
     let mut m = Module::new(ll);
     let (_, eitems, _) = entry_info(&m);
-    let loads = re!(r"@dx\.op\.(bufferLoad|textureLoad|sample|sampleLevel|sampleGrad|sampleBias|sampleCmp|sampleCmpLevelZero|textureGather|textureGatherCmp)\.f16\(");
-    let mut lines = vec![];
-    for ln in &m.lines {
-        if ln.starts_with("%dx.types.ResRet.f16 = type") || re!(r"^declare .*@dx\.op\.\w+\.f16\(").is_match(ln) {
-            continue; // replaced by the f32 forms below
-        }
-        let ln = if let Some(c) = re!(r"^(\s*%[\w.]+) = fpext half (%[\w.]+) to float(.*)$").captures(ln) {
-            format!("{} = fmul float {}, 1.000000e+00{}", &c[1], &c[2], &c[3])
-        } else {
-            let mut l = loads.replace_all(ln, "@dx.op.${1}.f32(").into_owned();
-            l = l.replace("%dx.types.ResRet.f16", "%dx.types.ResRet.f32");
-            // Typed resource element type F16 (8) -> F32 (9) in handle annotations: props word 1, low byte.
-            l = re!(r"%dx\.types\.ResourceProperties \{ i32 (\d+), i32 (\d+) \}")
-                .replace_all(&l, |c: &regex::Captures| {
-                    let w: i64 = c[2].parse().unwrap();
-                    format!("%dx.types.ResourceProperties {{ i32 {}, i32 {} }}", &c[1], if w & 0xff == 8 { w + 1 } else { w })
-                })
-                .into_owned();
-            // Resource struct type bodies: <N x half> / half -> float (the type names keep "half").
-            if let Some(c) = re!(r#"^(%"?class\.[^=]+ = type )(.*)$"#).captures(&l) {
-                l = format!("{}{}", &c[1], re!(r"\bhalf\b").replace_all(&c[2], "float"));
+    if re!(r"\bhalf\b|\bi16\b").is_match(ll) {
+        let loads = re!(r"@dx\.op\.(bufferLoad|textureLoad|sample|sampleLevel|sampleGrad|sampleBias|sampleCmp|sampleCmpLevelZero|textureGather|textureGatherCmp)\.f16\(");
+        let mut lines = vec![];
+        for ln in &m.lines {
+            if ln.starts_with("%dx.types.ResRet.f16 = type") || re!(r"^declare .*@dx\.op\.\w+\.f16\(").is_match(ln) {
+                continue; // replaced by the f32 forms below
             }
-            l
-        };
-        lines.push(ln);
-    }
-    m.lines = lines;
-    m.md = parse_md(&m.lines);
-    // Resource metadata: element type tag {0, 8 (F16)} -> {0, 9 (F32)} on SRV/UAV entries, in file order.
-    let order: Vec<(i64, String)> = m.lines.iter()
-        .filter_map(|ln| re!(r"^!(\d+) = (.*)$").captures(ln).map(|c| (c[1].parse().unwrap(), c[2].to_string())))
-        .collect();
-    for (i, body) in order {
-        if let Some(c) = re!(r"^!\{i32 \d+, .*, !(\d+)\}$").captures(&body) {
-            let tag: i64 = c[1].parse().unwrap();
-            if body.contains("undef") && m.md.get(&tag).map(String::as_str) == Some("!{i32 0, i32 8}") {
-                let new = m.add_md("!{i32 0, i32 9}");
-                m.set_md(i, &format!("{}!{new}}}", &body[..body.rfind('!').unwrap()]))?;
+            let ln = if let Some(c) = re!(r"^(\s*%[\w.]+) = fpext half (%[\w.]+) to float(.*)$").captures(ln) {
+                format!("{} = fmul float {}, 1.000000e+00{}", &c[1], &c[2], &c[3])
+            } else {
+                let mut l = loads.replace_all(ln, "@dx.op.${1}.f32(").into_owned();
+                l = l.replace("%dx.types.ResRet.f16", "%dx.types.ResRet.f32");
+                // Typed resource element type F16 (8) -> F32 (9) in handle annotations: props word 1, low byte.
+                l = re!(r"%dx\.types\.ResourceProperties \{ i32 (\d+), i32 (\d+) \}")
+                    .replace_all(&l, |c: &regex::Captures| {
+                        let w: i64 = c[2].parse().unwrap();
+                        format!("%dx.types.ResourceProperties {{ i32 {}, i32 {} }}", &c[1], if w & 0xff == 8 { w + 1 } else { w })
+                    })
+                    .into_owned();
+                // Resource struct type bodies: <N x half> / half -> float (the type names keep "half").
+                if let Some(c) = re!(r#"^(%"?class\.[^=]+ = type )(.*)$"#).captures(&l) {
+                    l = format!("{}{}", &c[1], re!(r"\bhalf\b").replace_all(&c[2], "float"));
+                }
+                l
+            };
+            lines.push(ln);
+        }
+        m.lines = lines;
+        m.md = parse_md(&m.lines);
+        // Resource metadata: element type tag {0, 8 (F16)} -> {0, 9 (F32)} on SRV/UAV entries, in file order.
+        let order: Vec<(i64, String)> = m.lines.iter()
+            .filter_map(|ln| re!(r"^!(\d+) = (.*)$").captures(ln).map(|c| (c[1].parse().unwrap(), c[2].to_string())))
+            .collect();
+        for (i, body) in order {
+            if let Some(c) = re!(r"^!\{i32 \d+, .*, !(\d+)\}$").captures(&body) {
+                let tag: i64 = c[1].parse().unwrap();
+                if body.contains("undef") && m.md.get(&tag).map(String::as_str) == Some("!{i32 0, i32 8}") {
+                    let new = m.add_md("!{i32 0, i32 9}");
+                    m.set_md(i, &format!("{}!{new}}}", &body[..body.rfind('!').unwrap()]))?;
+                }
             }
         }
-    }
-    // Shader flags: no longer uses native low precision (0x20).
-    let props_ref = md_ref(&eitems[4]).unwrap();
-    let mut props = m.items_of(&eitems[4]);
-    let mut k = 0;
-    while k + 1 < props.len() {
-        if int_val(&props[k]) == 0 {
-            props[k + 1] = format!("i64 {}", int_val(&props[k + 1]) & !0x20);
+        // Shader flags: no longer uses native low precision (0x20).
+        let props_ref = md_ref(&eitems[4]).unwrap();
+        let mut props = m.items_of(&eitems[4]);
+        let mut k = 0;
+        while k + 1 < props.len() {
+            if int_val(&props[k]) == 0 {
+                props[k + 1] = format!("i64 {}", int_val(&props[k + 1]) & !0x20);
+            }
+            k += 2;
         }
-        k += 2;
+        m.set_md(props_ref, &format!("!{{{}}}", props.join(", ")))?;
+        ensure_type(&mut m, "%dx.types.ResRet.f32", "{ float, float, float, float, i32 }");
     }
-    m.set_md(props_ref, &format!("!{{{}}}", props.join(", ")))?;
-    ensure_type(&mut m, "%dx.types.ResRet.f32", "{ float, float, float, float, i32 }");
+
+    // Turunkan Shader Model 6.6 -> 6.5 untuk semua shader yang lewat sini
+    if let Some(sm_node) = m.named_md("dx.shaderModel") {
+        let sm_id = md_ref(&sm_node).unwrap();
+        let updated = m.md[&sm_id].replace("i32 6, i32 6}", "i32 6, i32 5}");
+        m.set_md(sm_id, &updated)?;
+    }
+
     let mut text = m.text();
     let ops: BTreeSet<String> = re!(r"@dx\.op\.(\w+)\.f32\(").captures_iter(&text).map(|c| c[1].to_string()).collect();
     for op in ops {
