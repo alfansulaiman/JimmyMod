@@ -279,13 +279,16 @@ fn list_of(m: &Module, item: &str) -> Vec<String> {
     }
 }
 
-/// Set DXIL validator version to 1.5 when shader model is 6.5 (required by dxil.dll).
+/// Set or create DXIL validator version 1.5 when shader model is 6.5 (required by dxil.dll).
 fn set_valver_1_5(m: &mut Module) -> R<()> {
     if let Some(vv_node) = m.named_md("dx.valver") {
         if let Some(vv_id) = md_ref(&vv_node) {
             m.set_md(vv_id, "!{i32 1, i32 5}")?;
+            return Ok(());
         }
     }
+    let nid = m.add_md("!{i32 1, i32 5}");
+    m.lines.push(format!("!dx.valver = !{{!{nid}}}"));
     Ok(())
 }
 
@@ -323,7 +326,7 @@ fn lower_sm66_handles(m: &mut Module) -> R<()> {
     );
 
     let re_chfb = re!(
-        r"^\s*(%[\w.]+)\s*=\s*call\s+%dx\.types\.Handle\s+@dx\.op\.createHandleFromBinding\(i32\s+217,\s*%dx\.types\.ResBind\s*\{\s*i32\s+(-?\d+),\s*i32\s+(-?\d+),\s*i32\s+(-?\d+),\s*i8\s+(\d+)\s*\},\s*i32\s+([^,]+),\s*i1\s+(true|false)\)"
+        r"^\s*(%[\w.]+)\s*=\s*call\s+%dx\.types\.Handle\s+@dx\.op\.createHandleFromBinding\(i32\s+217,\s*%dx\.types\.ResBind\s+(?:zeroinitializer|\{\s*i32\s+(-?\d+),\s*i32\s+(-?\d+),\s*i32\s+(-?\d+),\s*i8\s+(\d+)\s*\}),\s*i32\s+([^,]+),\s*i1\s+(true|false)\)"
     );
     let re_ann = re!(
         r"^\s*(%[\w.]+)\s*=\s*call\s+%dx\.types\.Handle\s+@dx\.op\.annotateHandle\(i32\s+216,\s*%dx\.types\.Handle\s+(%[\w.]+),"
@@ -339,9 +342,10 @@ fn lower_sm66_handles(m: &mut Module) -> R<()> {
         }
         if let Some(c) = re_chfb.captures(ln) {
             let lhs = &c[1];
-            let lb: i64 = c[2].parse().unwrap();
-            let space: i64 = c[4].parse().unwrap();
-            let cls: i64 = c[5].parse().unwrap();
+            // If `zeroinitializer` matched, groups 2..=5 are None -> all zeros (lb=0, space=0, cls=0)
+            let lb: i64 = c.get(2).map_or(0, |m| m.as_str().parse().unwrap());
+            let space: i64 = c.get(4).map_or(0, |m| m.as_str().parse().unwrap());
+            let cls: i64 = c.get(5).map_or(0, |m| m.as_str().parse().unwrap());
             let idx = c[6].trim();
             let non_uniform = &c[7];
             let range_id = *range_map
@@ -355,7 +359,6 @@ fn lower_sm66_handles(m: &mut Module) -> R<()> {
         if let Some(c) = re_ann.captures(ln) {
             let dst = &c[1];
             let src = &c[2];
-            // Keep SSA value slot allocated so unnamed register numbering (%5, %6...) stays contiguous!
             new_lines.push(format!(
                 "  {dst} = select i1 true, %dx.types.Handle {src}, %dx.types.Handle {src}"
             ));
