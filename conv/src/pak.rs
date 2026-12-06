@@ -159,21 +159,26 @@ pub fn shader_id(container: &[u8]) -> String {
     container[4..20].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// (DXIL shader kind, SFI0 feature flags) of a container.
-pub fn classify(c: &[u8]) -> (Option<u32>, u64) {
+/// (DXIL shader kind, DXIL minor version, SFI0 feature flags) of a container.
+pub fn classify(c: &[u8]) -> (Option<u32>, u32, u64) {
     let rd32 = |at: usize| c.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    let (mut kind, mut flags) = (None, 0);
+    let (mut kind, mut minor, mut flags) = (None, 0, 0);
     for k in 0..rd32(28).unwrap_or(0) as usize {
         let Some(at) = rd32(32 + 4 * k).map(|a| a as usize) else { break };
         match c.get(at..at + 4) {
-            Some(b"DXIL") => kind = rd32(at + 8).map(|v| v >> 16),
+            Some(b"DXIL") => {
+                if let Some(v) = rd32(at + 8) {
+                    kind = Some(v >> 16);
+                    minor = v & 0xffff;
+                }
+            }
             Some(b"SFI0") => {
                 flags = c.get(at + 8..at + 16).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
             }
             _ => {}
         }
     }
-    (kind, flags)
+    (kind, minor, flags)
 }
 
 /// Walks up from `dir` to the folder that contains the pak (the game root).
