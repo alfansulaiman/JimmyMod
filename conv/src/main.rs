@@ -275,7 +275,7 @@ fn precache_main(game: &Path, out: &Path, want_lower16: bool, jobs: usize) -> Re
         if !seen.insert(id.clone()) {
             continue;
         }
-        let (kind, flags) = pak::classify(&c);
+        let (kind, minor, flags) = pak::classify(&c);
         if kind == Some(pak::KIND_MS) {
             mesh += 1;
             if out.join(format!("{id}.vs10.dxil")).exists() || out.join(format!("{id}.blocked")).exists() {
@@ -283,7 +283,7 @@ fn precache_main(game: &Path, out: &Path, want_lower16: bool, jobs: usize) -> Re
             } else {
                 todo.push(Job::Mesh(id, c));
             }
-        } else if want_lower16 && flags & pak::NEEDS_NATIVE16 != 0 {
+        } else if want_lower16 && ((flags & pak::NEEDS_NATIVE16 != 0) || minor >= 6) {
             if !out.join("lower16").join(format!("{id}.dxil")).exists() {
                 todo.push(Job::Lower16(id, c));
             }
