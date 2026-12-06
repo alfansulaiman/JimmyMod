@@ -1,5 +1,6 @@
 // meshemu d3d12.dll proxy: emulates mesh shader pipelines on GPUs without mesh shader support.
 // ABI v7: the mesh shader runs as the vertex shader, the compute pass writes only indices (see docs/DESIGN.md).
+#include <cstring>
 #include <windows.h>
 #include <d3d12.h>
 #include <atomic>
@@ -607,20 +608,19 @@ static bool Needs16(const D3D12_SHADER_BYTECODE* bc) {
     if (!bc || !bc->pShaderBytecode || bc->BytecodeLength < 32) return false;
     if (ShaderFeatureFlags(*bc) & kNeedsNative16) return true;
 
-    // Cek versi DXIL: turunkan SM 6.6+ ke SM 6.5 untuk AMD RX 570
     const uint8_t* p = static_cast<const uint8_t*>(bc->pShaderBytecode);
     SIZE_T sz = bc->BytecodeLength;
     auto rd32 = [&](size_t o) -> uint32_t {
         uint32_t v = 0;
-        if (o + 4 <= sz) memcpy(&v, p + o, 4);
+        if (o + 4 <= sz) std::memcpy(&v, p + o, 4);
         return v;
     };
-    if (rd32(0) != 0x43425844u) return false; // "DXBC"
+    if (rd32(0) != 0x43425844u) return false;
     uint32_t n = rd32(28);
     if (32 + n * 4 > sz) return false;
     for (uint32_t i = 0; i < n; ++i) {
         uint32_t off = rd32(32 + i * 4);
-        if (off + 16 <= sz && rd32(off) == 0x4c495844u) { // "DXIL"
+        if (off + 16 <= sz && rd32(off) == 0x4c495844u) {
             uint32_t ver = rd32(off + 8);
             uint32_t major = (ver >> 4) & 0xf;
             uint32_t minor = ver & 0xf;
@@ -629,7 +629,6 @@ static bool Needs16(const D3D12_SHADER_BYTECODE* bc) {
     }
     return false;
 }
-
     // Cek versi shader di dalam chunk DXIL (format DXIL programVersion: nibble 4-bit major & minor)
     const auto* b = static_cast<const uint8_t*>(bc->pShaderBytecode);
     uint32_t parts = *reinterpret_cast<const uint32_t*>(b + 28);
