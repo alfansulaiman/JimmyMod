@@ -163,6 +163,32 @@ def shader_kind(mod):
     return m.group(1), int(m.group(2)), int(m.group(3))
 
 
+def set_shader_model_and_dxil(mod, kind, smaj, smin):
+    """Ensure shader model and !dx.valver match any SM 6.6+ opcodes/attributes present in the module."""
+    text = mod.text()
+    needs_sm66 = bool(re.search(
+        r"@dx\.op\.(createHandleFromBinding|annotateHandle)\b|!\{i32 11,\s*i32 \d+\}", text
+    ))
+    if needs_sm66 and (smaj, smin) < (6, 6):
+        smaj, smin = 6, 6
+
+    sm_node = mod.named_md("dx.shaderModel")
+    if sm_node:
+        mod.set_md(md_ref(sm_node), f'!{{!"{kind}", i32 {smaj}, i32 {smin}}}')
+
+    if (smaj, smin) >= (6, 6):
+        vv_node = mod.named_md("dx.valver")
+        if vv_node:
+            vv_id = md_ref(vv_node)
+            items = md_items(mod.md[vv_id])
+            vmaj, vmin = int_val(items[0]), int_val(items[1])
+            if (vmaj, vmin) < (1, smin):
+                mod.set_md(vv_id, f"!{{i32 1, i32 {smin}}}")
+        else:
+            vv_id = mod.add_md(f"!{{i32 1, i32 {smin}}}")
+            mod.lines.append(f"!dx.valver = !{{!{vv_id}}}")
+
+
 def attr_group(mod, want):
     for ln in mod.lines:
         m = re.match(r"^attributes #(\d+) = \{ (.*) \}$", ln)
@@ -368,11 +394,12 @@ def convert_ms(ms_ll, ps_inputs, index_only=False):
     while idx_region + max_groups * vtx_bytes > SCRATCH_CAP:
         max_groups -= 1
 
-    # Metadata: shader model, entry (no signatures, no MS state), resources (+UAV, +CBV).
-    sm_id = md_ref(mod.named_md("dx.shaderModel"))
-    mod.set_md(sm_id, f'!{{!"cs", i32 {smaj}, i32 5}}')
+    # Metadata: shader model (SM 6.6+ required for createHandleFromBinding / annotateHandle), entry, resources.
+    out_smin = max(smin, 6)
+    set_shader_model_and_dxil(mod, "cs", smaj, out_smin)
     props_id = mod.add_md("!{" + ", ".join(new_props) + "}")
 
+    ensure_type(mod, "%dx.types.Handle", "{ i8* }")
     ensure_type(mod, "%struct.RWByteAddressBuffer", "{ i32 }")
     ensure_type(mod, "%struct.ByteAddressBuffer", "{ i32 }")
     ensure_type(mod, "%dx.types.ResRet.i32", "{ i32, i32, i32, i32, i32 }")
@@ -727,14 +754,15 @@ def convert_ms_to_vs(ms_ll):
     nthreads = int_val(md_items(mod.md[md_ref(ms_state[0])])[0])
     new_props = ["i32 0", f"i64 {flags | 0x10}"] + new_props
 
-    sm_id = md_ref(mod.named_md("dx.shaderModel"))
-    mod.set_md(sm_id, f'!{{!"vs", i32 {smaj}, i32 5}}')
+    out_smin = max(smin, 6)
+    set_shader_model_and_dxil(mod, "vs", smaj, out_smin)
     mask = mod.add_md("!{i32 3, i32 1}")
     semidx = mod.add_md("!{i32 0}")
     vid = mod.add_md(f'!{{i32 0, !"SV_VertexID", i8 5, i8 1, !{semidx}, i8 0, i32 1, i8 1, i32 0, i8 0, !{mask}}}')
     inputs = mod.add_md(f"!{{!{vid}}}")
     sig_id = mod.add_md(f"!{{!{inputs}, {sig[1]}, null}}")
 
+    ensure_type(mod, "%dx.types.Handle", "{ i8* }")
     ensure_type(mod, "%struct.ByteAddressBuffer", "{ i32 }")
     ensure_type(mod, "%dx.types.ResRet.i32", "{ i32, i32, i32, i32, i32 }")
     ensure_type(mod, "%dx.types.ResBind", "{ i32, i32, i32, i8 }")
@@ -944,70 +972,166 @@ def check_linkage(vs_ll, ps_ll):
 
 
 # ------------------------------------------------------------------------------------------------
-
-# ------------------------------------------------------------------------------------------------
 # Native 16-bit lowering (GPUs without Native16BitShaderOps, e.g. Pascal)
 # ------------------------------------------------------------------------------------------------
 
 LOWER16_LOADS = ("bufferLoad", "textureLoad", "sample", "sampleLevel", "sampleGrad", "sampleBias", "sampleCmp",
                  "sampleCmpLevelZero", "textureGather", "textureGatherCmp")
 
+# DXIL component type remapping for typed resources:
+# min16int (2) -> int (4), min16uint (3) -> uint (5), min16float (8) -> float (9)
+COMP16_TO_32 = {2: 4, 3: 5, 8: 9}
+
 
 def lower_native16(ll):
     mod = Module(ll)
     eid, eitems, _ = entry_info(mod)
+    kind, smaj, smin = shader_kind(mod)
+
     if re.search(r"\bhalf\b|\bi16\b", ll):
         lines = []
+        io_counter = [0]
+
+        def io_tmp():
+            io_counter[0] += 1
+            return f"%emu.l16.{io_counter[0]}"
+
         for ln in mod.lines:
-            if ln.startswith("%dx.types.ResRet.f16 = type") or re.match(r"^declare .*@dx\.op\.\w+\.f16\(", ln):
-                continue  # replaced by the f32 forms below
-            m = re.match(r"^(\s*%[\w.]+) = fpext half (%[\w.]+) to float(.*)$", ln)
+            # Drop old f16/i16 ResRet types and non-I/O .f16/.i16 declarations (re-added as .f32/.i32 if needed)
+            if ln.startswith("%dx.types.ResRet.f16 = type") or ln.startswith("%dx.types.ResRet.i16 = type"):
+                continue
+            if re.match(r"^declare .*@dx\.op\.(?!loadInput\.|storeOutput\.)\w+\.(f16|i16)\(", ln):
+                continue
+
+            # 1. fpext half -> float becomes float identity (fmul 1.0)
+            m = re.match(r"^(\s*%[\w.]+) = fpext half ([^\s,]+) to float(.*)$", ln)
             if m:
-                ln = f"{m.group(1)} = fmul float {m.group(2)}, 1.000000e+00{m.group(3)}"
-            else:
-                ln = re.sub(r"@dx\.op\.(" + "|".join(LOWER16_LOADS) + r")\.f16\(", r"@dx.op.\1.f32(", ln)
-                ln = ln.replace("%dx.types.ResRet.f16", "%dx.types.ResRet.f32")
-                ln = re.sub(r"%dx\.types\.ResourceProperties \{ i32 (\d+), i32 (\d+) \}",
-                            lambda mm: "%dx.types.ResourceProperties { i32 " + mm.group(1) + ", i32 " +
-                            str(int(mm.group(2)) + 1 if int(mm.group(2)) & 0xff == 8 else int(mm.group(2))) + " }", ln)
-                m = re.match(r'^(%"?class\.[^=]+ = type )(.*)$', ln)
-                if m:
-                    ln = m.group(1) + re.sub(r"\bhalf\b", "float", m.group(2))
+                lines.append(f"{m.group(1)} = fmul float {m.group(2)}, 1.000000e+00{m.group(3)}")
+                continue
+
+            # 2. fptrunc float -> half becomes float identity (fmul 1.0)
+            m = re.match(r"^(\s*%[\w.]+) = fptrunc float ([^\s,]+) to half(.*)$", ln)
+            if m:
+                lines.append(f"{m.group(1)} = fmul float {m.group(2)}, 1.000000e+00{m.group(3)}")
+                continue
+
+            # 3. sext/zext i16 -> i32 becomes i32 identity (add 0)
+            m = re.match(r"^(\s*%[\w.]+) = (?:sext|zext) i16 ([^\s,]+) to i32(.*)$", ln)
+            if m:
+                lines.append(f"{m.group(1)} = add i32 {m.group(2)}, 0{m.group(3)}")
+                continue
+
+            # 4. trunc i32 -> i16 becomes i32 identity (add 0)
+            m = re.match(r"^(\s*%[\w.]+) = trunc i32 ([^\s,]+) to i16(.*)$", ln)
+            if m:
+                lines.append(f"{m.group(1)} = add i32 {m.group(2)}, 0{m.group(3)}")
+                continue
+
+            # 5. Signature I/O bridge: loadInput.f16/i16 and storeOutput.f16/i16 keep their signature types
+            #    while internal SSA values are promoted to float/i32.
+            m = re.match(r"^(\s*)(%[\w.]+) = call (half|i16) @dx\.op\.loadInput\.(f16|i16)\((.*)\)$", ln)
+            if m:
+                indent, lhs, rty, suf, args = m.groups()
+                raw = io_tmp()
+                ext = f"fpext half {raw} to float" if rty == "half" else f"sext i16 {raw} to i32"
+                lines.append(f"{indent}{raw} = call {rty} @dx.op.loadInput.{suf}({args})")
+                lines.append(f"{indent}{lhs} = {ext}")
+                continue
+
+            m = re.match(r"^(\s*)call void @dx\.op\.storeOutput\.(f16|i16)\((.*),\s*(half|i16)\s+([^)]+)\)$", ln)
+            if m:
+                indent, suf, prefix_args, vty, val = m.groups()
+                narrow = io_tmp()
+                conv = f"fptrunc float {val} to half" if vty == "half" else f"trunc i32 {val} to i16"
+                lines.append(f"{indent}{narrow} = {conv}")
+                lines.append(f"{indent}call void @dx.op.storeOutput.{suf}({prefix_args}, {vty} {narrow})")
+                continue
+
+            # 6. Lower typed f16/i16 loads and ResRet types -> f32/i32
+            ln = re.sub(r"@dx\.op\.(" + "|".join(LOWER16_LOADS) + r")\.f16\(", r"@dx.op.\1.f32(", ln)
+            ln = re.sub(r"@dx\.op\.(" + "|".join(LOWER16_LOADS) + r")\.i16\(", r"@dx.op.\1.i32(", ln)
+            ln = ln.replace("%dx.types.ResRet.f16", "%dx.types.ResRet.f32")
+            ln = ln.replace("%dx.types.ResRet.i16", "%dx.types.ResRet.i32")
+
+            # 7. Lower remaining 16-bit instructions, intrinsics, phis, selects, and comparisons
+            if not ln.startswith("!") and not ln.startswith("declare"):
+                ln = re.sub(r"@dx\.op\.(\w+)\.f16\(", r"@dx.op.\1.f32(", ln)
+                ln = re.sub(r"@dx\.op\.(\w+)\.i16\(", r"@dx.op.\1.i32(", ln)
+                ln = re.sub(r"\bhalf\b", "float", ln)
+                ln = re.sub(r"\bi16\b", "i32", ln)
+
+            # 8. Update ResourceProperties 16-bit element types (min16int/uint/float -> 32-bit)
+            def _promote_res_props(mm):
+                kind_val, elem_val = int(mm.group(1)), int(mm.group(2))
+                comp = elem_val & 0xFF
+                if comp in COMP16_TO_32:
+                    elem_val = (elem_val & ~0xFF) | COMP16_TO_32[comp]
+                return f"%dx.types.ResourceProperties {{ i32 {kind_val}, i32 {elem_val} }}"
+
+            ln = re.sub(r"%dx\.types\.ResourceProperties \{ i32 (\d+), i32 (\d+) \}", _promote_res_props, ln)
+
+            # 9. Struct/class types containing half or i16
+            m = re.match(r'^(%"?class\.[^=]+ = type )(.*)$', ln)
+            if m:
+                body_ty = re.sub(r"\bhalf\b", "float", m.group(2))
+                body_ty = re.sub(r"\bi16\b", "i32", body_ty)
+                ln = m.group(1) + body_ty
+
             lines.append(ln)
+
         mod.lines = lines
         mod.md = {}
         for ln in mod.lines:
             m = re.match(r"^!(\d+) = (.*)$", ln)
             if m:
                 mod.md[int(m.group(1))] = m.group(2)
+
         for i, body in list(mod.md.items()):
             m = re.match(r"^!\{i32 \d+, .*, !(\d+)\}$", body)
-            if m and "undef" in body and mod.md.get(int(m.group(1))) == "!{i32 0, i32 8}":
-                new = mod.add_md("!{i32 0, i32 9}")
-                mod.set_md(i, body[:body.rfind("!")] + f"!{new}}}")
+            if m and "undef" in body:
+                ref_md = mod.md.get(int(m.group(1)), "")
+                m_comp = re.fullmatch(r"!\{i32 0, i32 (\d+)\}", ref_md)
+                if m_comp and int(m_comp.group(1)) in COMP16_TO_32:
+                    new_comp = COMP16_TO_32[int(m_comp.group(1))]
+                    new = mod.add_md(f"!{{i32 0, i32 {new_comp}}}")
+                    mod.set_md(i, body[: body.rfind("!")] + f"!{new}}}")
+
+        # Clear Native16BitOps shader flag (bit 0x20)
         props = md_items(mod.md[md_ref(eitems[4])])
         for k in range(0, len(props) - 1, 2):
             if int_val(props[k]) == 0:
                 props[k + 1] = f"i64 {int_val(props[k + 1]) & ~0x20}"
         mod.set_md(md_ref(eitems[4]), "!{" + ", ".join(props) + "}")
-        ensure_type(mod, "%dx.types.ResRet.f32", "{ float, float, float, float, i32 }")
 
-    # Turunkan Shader Model 6.6 -> 6.5 untuk semua shader yang lewat sini
-    sm_node = mod.named_md("dx.shaderModel")
-    if sm_node:
-        sm_id = md_ref(sm_node)
-        mod.set_md(sm_id, re.sub(r'i32 6, i32 6\}', 'i32 6, i32 5}', mod.md[sm_id]))
+        ensure_type(mod, "%dx.types.ResRet.f32", "{ float, float, float, float, i32 }")
+        ensure_type(mod, "%dx.types.ResRet.i32", "{ i32, i32, i32, i32, i32 }")
+
+    # Keep shader model and DXIL version aligned with opcodes in the module
+    set_shader_model_and_dxil(mod, kind, smaj, smin)
 
     text = mod.text()
-    for op in sorted(set(re.findall(r"@dx\.op\.(\w+)\.f32\(", text))):
-        if op in LOWER16_LOADS and not re.search(rf"^declare .*@dx\.op\.{op}\.f32\(", text, re.M):
-            m = re.search(rf"call %dx\.types\.ResRet\.f32 @dx\.op\.{op}\.f32\(([^)]*)\)", text)
-            args = ", ".join(a.strip().rsplit(" ", 1)[0] for a in m.group(1).split(","))
-            readonly = attr_group(mod, "nounwind readonly")
-            mod.lines.append(f"declare %dx.types.ResRet.f32 @dx.op.{op}.f32({args}) #{readonly}")
-            text = mod.text()
+    # Ensure declarations exist for all promoted @dx.op.*.(f32|i32) intrinsics
+    for op, suf in sorted(set(re.findall(r"@dx\.op\.(\w+)\.(f32|i32)\(", text))):
+        if not re.search(rf"^declare .*@dx\.op\.{op}\.{suf}\(", text, re.M):
+            m = re.search(rf"call (%dx\.types\.ResRet\.{suf}|float|i32) @dx\.op\.{op}\.{suf}\(([^)]*)\)", text)
+            if m:
+                ret_ty = m.group(1)
+                args = ", ".join(a.strip().rsplit(" ", 1)[0] for a in m.group(2).split(","))
+                attrs = "nounwind readonly" if ret_ty.startswith("%dx.types.ResRet") else "nounwind readnone"
+                ag = attr_group(mod, attrs)
+                mod.lines.append(f"declare {ret_ty} @dx.op.{op}.{suf}({args}) #{ag}")
+                text = mod.text()
+
+    mod.lines = drop_unused_decls(mod.lines)
+    text = mod.text()
+
     body = re.search(r"^define void @[\w.$]+\(\) \{\n(.*?)^\}", text, re.S | re.M).group(1)
-    left = sorted(set(l.strip() for l in body.splitlines() if re.search(r"\bhalf\b|\bi16\b", l)))
+    # Ignore only the intentional loadInput/storeOutput signature bridge instructions
+    left = sorted(set(
+        l.strip() for l in body.splitlines()
+        if re.search(r"\bhalf\b|\bi16\b", l)
+        and not re.search(r"@dx\.op\.(loadInput|storeOutput)\.(f16|i16)\b|fpext half |fptrunc float .* to half|sext i16 |trunc i32 .* to i16", l)
+    ))
     if left:
         raise ConvertError("native 16-bit ops other than typed loads: " + left[0][:160])
     return text
