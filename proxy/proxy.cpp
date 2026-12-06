@@ -2,6 +2,7 @@
 // ABI v7: the mesh shader runs as the vertex shader, the compute pass writes only indices (see docs/DESIGN.md).
 #include <algorithm>
 #include <cstring>
+#include <cstdint>
 #include <windows.h>
 #include <d3d12.h>
 #include <atomic>
@@ -594,10 +595,10 @@ static void RunConverter() {
         Log("converter finished (exit %lu, %llu ms)", code, (unsigned long long)(GetTickCount64() - t0));
 }
 
-// --- Native 16-bit lowering for the game's own shaders -------------------------------------------
-// GPUs without Native16BitShaderOps (e.g. Pascal) reject pipelines whose shaders use 16-bit types. The game's
-// use is limited to 16-bit-float typed loads, which convert.py --lower16 rewrites as 32-bit loads. Lowered
-// shaders are cached in cache\lower16\<id>.dxil.
+// --- Native 16-bit lowering & SM 6.6 -> SM 6.5 downgrade for the game's own shaders ----------------
+// GPUs capped at SM 6.5 without Native16BitShaderOps (e.g. Polaris/RX 570) reject pipelines whose shaders
+// use 16-bit types or SM 6.6+. convert.py --lower16 rewrites 16-bit loads as 32-bit and downgrades SM 6.6
+// resource bindings to SM 6.5. Lowered shaders are cached in cache\lower16\<id>.dxil.
 
 static UINT64 ShaderFeatureFlags(const D3D12_SHADER_BYTECODE& bc);
 
@@ -951,7 +952,7 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
         if (e->rs) e->rs->AddRef();  // kept for late builds
     }
     if (psBc) e->psBytes.assign((const char*)psBc->pShaderBytecode, (const char*)psBc->pShaderBytecode + psBc->BytecodeLength);
-    if (psBc && g_native16.load() == 0 && Needs16(psBc)) {
+    if (psBc && Needs16(psBc)) {
         std::vector<char> low;
         if (Lower16(*psBc, low)) e->psBytes = low;  // the emulated pipeline pairs it with our VS
     }
@@ -1662,7 +1663,7 @@ static std::atomic<bool> g_spoof122{false};
 static HRESULT STDMETHODCALLTYPE Hk_CheckFeatureSupport(ID3D12Device* self, D3D12_FEATURE f, void* data, UINT size) {
     HRESULT hr = ORIG(t_devCheckFeatureSupport, self, decltype(&Hk_CheckFeatureSupport))(self, f, data, size);
 
-    // 0. WAJIB ADA: Spoof MeshShaderTier (bagian asli yang terhapus)
+    // 0. Spoof MeshShaderTier
     if (f == D3D12_FEATURE_D3D12_OPTIONS7 && SUCCEEDED(hr) && size >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS7)) {
         auto o7 = (D3D12_FEATURE_DATA_D3D12_OPTIONS7*)data;
         if (o7->MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED) {
@@ -1698,6 +1699,7 @@ static HRESULT STDMETHODCALLTYPE Hk_CheckFeatureSupport(ID3D12Device* self, D3D1
 
     return hr;
 }
+
 static void HookDevice(void* obj) {
     ID3D12Device4* d = nullptr;
     if (FAILED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&d)))) {
