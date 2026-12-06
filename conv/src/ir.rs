@@ -282,21 +282,15 @@ fn list_of(m: &Module, item: &str) -> Vec<String> {
 /// Set DXIL validator version to 1.5 when shader model is 6.5 (required by dxil.dll).
 fn set_valver_1_5(m: &mut Module) -> R<()> {
     if let Some(vv_node) = m.named_md("dx.valver") {
-        let vv_id = md_ref(&vv_node).unwrap();
-        let cur = m.md[&vv_id].clone();
-        if let Some(c) = re!(r"!\{i32 (\d+), i32 (\d+)\}").captures(&cur) {
-            let maj: i64 = c[1].parse().unwrap();
-            let min: i64 = c[2].parse().unwrap();
-            if (maj, min) > (1, 5) {
-                m.set_md(vv_id, "!{i32 1, i32 5}")?;
-            }
+        if let Some(vv_id) = md_ref(&vv_node) {
+            m.set_md(vv_id, "!{i32 1, i32 5}")?;
         }
     }
     Ok(())
 }
 
 /// Replace SM 6.6 `createHandleFromBinding` (217) + `annotateHandle` (216) with SM 6.5 `createHandle` (57)
-/// using resource range IDs from `!dx.resources`.
+/// while preserving sequential SSA register numbering (%1, %2, %3...).
 fn lower_sm66_handles(m: &mut Module) -> R<()> {
     if !m.lines.iter().any(|ln| ln.contains("@dx.op.createHandleFromBinding") || ln.contains("@dx.op.annotateHandle")) {
         return Ok(());
@@ -335,7 +329,6 @@ fn lower_sm66_handles(m: &mut Module) -> R<()> {
         r"^\s*(%[\w.]+)\s*=\s*call\s+%dx\.types\.Handle\s+@dx\.op\.annotateHandle\(i32\s+216,\s*%dx\.types\.Handle\s+(%[\w.]+),"
     );
 
-    let mut alias_map: HashMap<String, String> = HashMap::new();
     let mut new_lines = Vec::with_capacity(m.lines.len());
 
     for ln in &m.lines {
@@ -360,30 +353,15 @@ fn lower_sm66_handles(m: &mut Module) -> R<()> {
             continue;
         }
         if let Some(c) = re_ann.captures(ln) {
-            let dst = c[1].to_string();
-            let src = c[2].to_string();
-            let resolved = alias_map.get(&src).cloned().unwrap_or(src);
-            alias_map.insert(dst, resolved);
+            let dst = &c[1];
+            let src = &c[2];
+            // Keep SSA value slot allocated so unnamed register numbering (%5, %6...) stays contiguous!
+            new_lines.push(format!(
+                "  {dst} = select i1 true, %dx.types.Handle {src}, %dx.types.Handle {src}"
+            ));
             continue;
         }
         new_lines.push(ln.clone());
-    }
-
-    if !alias_map.is_empty() {
-        let token_re = re!(r"%[\w.]+");
-        for ln in &mut new_lines {
-            if ln.contains('%') {
-                *ln = token_re
-                    .replace_all(ln, |c: &regex::Captures| {
-                        let mut cur = c[0].to_string();
-                        while let Some(next) = alias_map.get(&cur) {
-                            cur = next.clone();
-                        }
-                        cur
-                    })
-                    .into_owned();
-            }
-        }
     }
 
     m.lines = drop_unused_decls(new_lines);
@@ -1635,15 +1613,24 @@ pub fn lower_native16(ll: &str) -> R<String> {
     lower_sm66_handles(&mut m)?;
 
     let text = m.text();
-    let body = re!(r"(?sm)^define void @[\w.$]+\(\) \{\n(.*?)^\}")
-        .captures(&text)
-        .unwrap()[1]
-        .to_string();
-    let left: BTreeSet<&str> = body
-        .lines()
-        .filter(|l| re!(r"\bhalf\b|\bi16\b").is_match(l))
-        .map(str::trim)
-        .collect();
+    let mut in_fn = false;
+    let mut left: BTreeSet<&str> = BTreeSet::new();
+    for l in text.lines() {
+        let t = l.trim();
+        if t.starts_with("define ") {
+            in_fn = true;
+            continue;
+        }
+        if in_fn {
+            if t == "}" {
+                in_fn = false;
+                continue;
+            }
+            if re!(r"\bhalf\b|\bi16\b").is_match(t) {
+                left.insert(t);
+            }
+        }
+    }
     if let Some(first) = left.iter().next() {
         bail!(
             "remaining 16-bit ops: {}",
