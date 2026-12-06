@@ -202,23 +202,21 @@ def add_group_offset(mod, res):
     the resource list res (modified in place) and return the entry-block lines that load it into %emu.ox,
     %emu.oy, %emu.oz. The proxy splits a DispatchMesh larger than maxGroups into chunks; each chunk runs with
     chunk-local group ids and the offset puts the game's SV_GroupID back at its original value."""
-    ensure_type(mod, "%dx.types.Handle", "{ i8* }")
     ensure_type(mod, "%dx.types.CBufRet.i32", "{ i32, i32, i32, i32 }")
     ensure_type(mod, "%struct.EmuGroupOffset", "{ <3 x i32> }")
     lst = md_items(mod.md[md_ref(res[2])]) if res[2] != "null" else []
-    rid = len(lst)
-    nid = mod.add_md(f"!{{i32 {rid}, %struct.EmuGroupOffset* undef, !\"\", i32 {EMU_SPACE}, i32 0, i32 1, "
+    nid = mod.add_md(f"!{{i32 {len(lst)}, %struct.EmuGroupOffset* undef, !\"\", i32 {EMU_SPACE}, i32 0, i32 1, "
                      "i32 12, null}")
     res[2] = f"!{mod.add_md('!{' + ', '.join(lst + [f'!{nid}']) + '}')}"
     ensure_decl(mod, "dx.op.cbufferLoadLegacy.i32",
                 "declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32) "
                 f"#{attr_group(mod, 'nounwind readonly')}")
-    ensure_decl(mod, "dx.op.createHandle",
-                "declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) "
-                f"#{attr_group(mod, 'nounwind readonly')}")
     return [
-        f"  %emu.hc = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 {rid}, i32 0, i1 false)",
-        "  %emu.o = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %emu.hc, i32 0)",
+        "  %emu.hc = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind "
+        f"{{ i32 0, i32 0, i32 {EMU_SPACE}, i8 2 }}, i32 0, i1 false)",
+        "  %emu.cb = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.hc, "
+        "%dx.types.ResourceProperties { i32 13, i32 12 })",
+        "  %emu.o = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %emu.cb, i32 0)",
         "  %emu.ox = extractvalue %dx.types.CBufRet.i32 %emu.o, 0",
         "  %emu.oy = extractvalue %dx.types.CBufRet.i32 %emu.o, 1",
         "  %emu.oz = extractvalue %dx.types.CBufRet.i32 %emu.o, 2",
@@ -375,7 +373,6 @@ def convert_ms(ms_ll, ps_inputs, index_only=False):
     mod.set_md(sm_id, f'!{{!"cs", i32 {smaj}, i32 5}}')
     props_id = mod.add_md("!{" + ", ".join(new_props) + "}")
 
-    ensure_type(mod, "%dx.types.Handle", "{ i8* }")
     ensure_type(mod, "%struct.RWByteAddressBuffer", "{ i32 }")
     ensure_type(mod, "%struct.ByteAddressBuffer", "{ i32 }")
     ensure_type(mod, "%dx.types.ResRet.i32", "{ i32, i32, i32, i32, i32 }")
@@ -393,11 +390,10 @@ def convert_ms(ms_ll, ps_inputs, index_only=False):
         nid = mod.add_md(entry_fmt.format(id=rid))
         lst.append(f"!{nid}")
         res[slot] = f"!{mod.add_md('!{' + ', '.join(lst) + '}')}"
-        return rid
 
-    uav_rid = append_res(1, "!{{i32 {id}, %struct.RWByteAddressBuffer* undef, !\"\", i32 " + str(EMU_SPACE) +
+    append_res(1, "!{{i32 {id}, %struct.RWByteAddressBuffer* undef, !\"\", i32 " + str(EMU_SPACE) +
                ", i32 0, i32 1, i32 11, i1 false, i1 false, i1 false, null}}")
-    srv_rid = append_res(0, "!{{i32 {id}, %struct.ByteAddressBuffer* undef, !\"\", i32 " + str(EMU_SPACE) +
+    append_res(0, "!{{i32 {id}, %struct.ByteAddressBuffer* undef, !\"\", i32 " + str(EMU_SPACE) +
                ", i32 1, i32 1, i32 11, i32 0, null}}")
     offset_lines = add_group_offset(mod, res)
     mod.set_md(res_ref, "!{" + ", ".join(res) + "}")
@@ -431,13 +427,14 @@ def convert_ms(ms_ll, ps_inputs, index_only=False):
     if not tail_fill:
         nodup = attr_group(mod, "noduplicate nounwind")
         ensure_decl(mod, "dx.op.barrier", f"declare void @dx.op.barrier(i32, i32) #{nodup}")
-    
-    ensure_decl(mod, "dx.op.createHandle",
-                f"declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #{readnone}")
+    ensure_decl(mod, "dx.op.createHandleFromBinding",
+                f"declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1) #{readnone}")
+    ensure_decl(mod, "dx.op.annotateHandle",
+                f"declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties) #{readnone}")
     ensure_type(mod, "%dx.types.ResBind", "{ i32, i32, i32, i8 }")
     ensure_type(mod, "%dx.types.ResourceProperties", "{ i32, i32 }")
     mod.lines = [ln for ln in mod.lines
-                 if not re.match(r"^declare .*@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput|createHandleFromBinding|annotateHandle)", ln)]
+                 if not re.match(r"^declare .*@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput)", ln)]
 
     by_id = {e["id"]: e for e in outputs}
     out, counter = [], [0]
@@ -546,8 +543,14 @@ def convert_ms(ms_ll, ps_inputs, index_only=False):
             in_main = True
             out.append(ln)
             out += [
-                f"  %emu.uav = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 {uav_rid}, i32 0, i1 false)",
-                f"  %emu.args = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 {srv_rid}, i32 0, i1 false)",
+                "  %emu.hu = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind "
+                f"{{ i32 0, i32 0, i32 {EMU_SPACE}, i8 1 }}, i32 0, i1 false)",
+                "  %emu.uav = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.hu, "
+                "%dx.types.ResourceProperties { i32 4107, i32 0 })",
+                "  %emu.ha = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind "
+                f"{{ i32 1, i32 1, i32 {EMU_SPACE}, i8 0 }}, i32 1, i1 false)",
+                "  %emu.args = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.ha, "
+                "%dx.types.ResourceProperties { i32 11, i32 0 })",
                 "  %emu.d = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle %emu.args, "
                 "i32 0, i32 undef, i8 7, i32 4)",
                 "  %emu.dimx = extractvalue %dx.types.ResRet.i32 %emu.d, 0",
@@ -732,7 +735,6 @@ def convert_ms_to_vs(ms_ll):
     inputs = mod.add_md(f"!{{!{vid}}}")
     sig_id = mod.add_md(f"!{{!{inputs}, {sig[1]}, null}}")
 
-    ensure_type(mod, "%dx.types.Handle", "{ i8* }")
     ensure_type(mod, "%struct.ByteAddressBuffer", "{ i32 }")
     ensure_type(mod, "%dx.types.ResRet.i32", "{ i32, i32, i32, i32, i32 }")
     ensure_type(mod, "%dx.types.ResBind", "{ i32, i32, i32, i8 }")
@@ -743,9 +745,8 @@ def convert_ms_to_vs(ms_ll):
         mod.lines.append(f"!dx.resources = !{{!{res_ref}}}")
     res = md_items(mod.md[res_ref])
     lst = md_items(mod.md[md_ref(res[0])]) if res[0] != "null" else []
-    rid = len(lst)
-    nid = mod.add_md(f"!{{i32 {rid}, %struct.ByteAddressBuffer* undef, !\"\", i32 {EMU_SPACE}, i32 1, i32 1, "
-                     "i32 11, i32 0, null}}")
+    nid = mod.add_md(f"!{{i32 {len(lst)}, %struct.ByteAddressBuffer* undef, !\"\", i32 {EMU_SPACE}, i32 1, i32 1, "
+                     "i32 11, i32 0, null}")
     res[0] = f"!{mod.add_md('!{' + ', '.join(lst + [f'!{nid}']) + '}')}"
     offset_lines = add_group_offset(mod, res)
     mod.set_md(res_ref, "!{" + ", ".join(res) + "}")
@@ -761,8 +762,10 @@ def convert_ms_to_vs(ms_ll):
     ensure_decl(mod, "dx.op.loadInput.i32", f"declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #{readnone}")
     ensure_decl(mod, "dx.op.rawBufferLoad.i32",
                 f"declare %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32, %dx.types.Handle, i32, i32, i8, i32) #{readonly}")
-    ensure_decl(mod, "dx.op.createHandle",
-                f"declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #{readnone}")
+    ensure_decl(mod, "dx.op.createHandleFromBinding",
+                f"declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1) #{readnone}")
+    ensure_decl(mod, "dx.op.annotateHandle",
+                f"declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties) #{readnone}")
     llty = {"f32": "float", "i32": "i32", "f16": "half", "i16": "i16"}
     for ty in sorted(set(re.findall(r"@dx\.op\.storeVertexOutput\.(\w+)\(", ms_ll))):
         if ty not in llty:
@@ -770,7 +773,7 @@ def convert_ms_to_vs(ms_ll):
         ensure_decl(mod, f"dx.op.storeOutput.{ty}",
                     f"declare void @dx.op.storeOutput.{ty}(i32, i32, i32, i8, {llty[ty]}) #{nounwind}")
     mod.lines = [ln for ln in mod.lines if not (
-        re.match(r"^declare .*@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput|createHandleFromBinding|annotateHandle)", ln) or
+        re.match(r"^declare .*@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput)", ln) or
         re.match(r"^declare .*" + THREAD_ID_OPS, ln))]
 
     entry_fn = re.search(r"@([\w.$]+)", eitems[0]).group(1)
@@ -783,8 +786,11 @@ def convert_ms_to_vs(ms_ll):
                 "  %emu.vid = call i32 @dx.op.loadInput.i32(i32 4, i32 0, i32 0, i8 0, i32 undef)",
                 f"  %emu.g = udiv i32 %emu.vid, {max_verts}",
                 f"  %emu.t = urem i32 %emu.vid, {max_verts}",
-                f"  %emu.ha = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 {rid}, i32 0, i1 false)",
-                "  %emu.d = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle %emu.ha, "
+                "  %emu.ha = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind "
+                f"{{ i32 1, i32 1, i32 {EMU_SPACE}, i8 0 }}, i32 1, i1 false)",
+                "  %emu.args = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.ha, "
+                "%dx.types.ResourceProperties { i32 11, i32 0 })",
+                "  %emu.d = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle %emu.args, "
                 "i32 0, i32 undef, i8 3, i32 4)",
                 "  %emu.dimx = extractvalue %dx.types.ResRet.i32 %emu.d, 0",
                 "  %emu.dimy = extractvalue %dx.types.ResRet.i32 %emu.d, 1",
@@ -950,59 +956,6 @@ LOWER16_LOADS = ("bufferLoad", "textureLoad", "sample", "sampleLevel", "sampleGr
 def lower_native16(ll):
     mod = Module(ll)
     eid, eitems, _ = entry_info(mod)
-    
-    # --- DOWNLEVEL SM 6.6 HANDLES TO SM 6.5 ---
-    ensure_type(mod, "%dx.types.Handle", "{ i8* }")
-    ensure_type(mod, "%dx.types.ResBind", "{ i32, i32, i32, i8 }")
-    ensure_type(mod, "%dx.types.ResourceProperties", "{ i32, i32 }")
-
-    range_map = {}
-    res_node = mod.named_md("dx.resources")
-    if res_node:
-        r_items = md_items("!{" + res_node + "}")
-        class_to_list = {2: r_items[0], 0: r_items[1], 1: r_items[2], 3: r_items[3]}
-        for cls, lst_ref in class_to_list.items():
-            if lst_ref and lst_ref != "null":
-                lst_items = md_items(mod.md[md_ref(lst_ref)])
-                for idx, item_ref in enumerate(lst_items):
-                    it = md_items(mod.md[md_ref(item_ref)])
-                    space = int_val(it[3])
-                    lower = int_val(it[4])
-                    range_map[(space, lower, cls)] = idx
-
-    def repl_binding(m):
-        lhs = m.group(1)
-        lower = int(m.group(2))
-        space = int(m.group(4))
-        cls = int(m.group(5))
-        index = m.group(6)
-        nonunif = m.group(7)
-        rid = range_map.get((space, lower, cls), 0)
-        return f'{lhs} = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 {cls}, i32 {rid}, i32 {index}, i1 {nonunif})'
-
-    annotate_map = {}
-    new_lines = []
-    for ln in mod.lines:
-        m = re.match(r"^\s*(%[\w.]+) = call %dx.types.Handle @dx\.op\.annotateHandle\(i32 216, %dx\.types\.Handle (%[\w.]+),", ln)
-        if m:
-            annotate_map[m.group(1)] = m.group(2)
-            continue
-        ln = re.sub(r"^(\s*%[\w.]+) = call %dx\.types\.Handle @dx\.op\.createHandleFromBinding\(i32 217, %dx\.types\.ResBind \{ i32 (-?\d+), i32 (-?\d+), i32 (-?\d+), i8 (\d+) \}, i32 (%[\w.]+|\d+), i1 (\w+)\)", repl_binding, ln)
-        new_lines.append(ln)
-    mod.lines = new_lines
-
-    for i in range(len(mod.lines)):
-        for k, v in annotate_map.items():
-            mod.lines[i] = re.sub(rf"\b{re.escape(k)}\b", v, mod.lines[i])
-        
-        # Fix pointer bitcast (I8 can only be used as immediate...)
-        mod.lines[i] = re.sub(r'bitcast \[(\d+) x float\]\* (%[\w.]+) to i8\*', r'inttoptr (i64 ptrtoint ([\1 x float]* \2 to i64)) to i8*', mod.lines[i])
-        mod.lines[i] = re.sub(r'bitcast \[(\d+) x half\]\* (%[\w.]+) to i8\*', r'inttoptr (i64 ptrtoint ([\1 x half]* \2 to i64)) to i8*', mod.lines[i])
-
-    mod.lines = [ln for ln in mod.lines if "@dx.op.createHandleFromBinding" not in ln and "@dx.op.annotateHandle" not in ln]
-    ensure_decl(mod, "dx.op.createHandle", f"declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #{attr_group(mod, 'nounwind readonly')}")
-    
-    # --- ORIGINAL NATIVE16 LOGIC ---
     if re.search(r"\bhalf\b|\bi16\b", ll):
         lines = []
         for ln in mod.lines:
