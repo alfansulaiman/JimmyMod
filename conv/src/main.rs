@@ -283,7 +283,7 @@ fn precache_main(game: &Path, out: &Path, want_lower16: bool, jobs: usize) -> Re
             } else {
                 todo.push(Job::Mesh(id, c));
             }
-        } else if want_lower16 && ((flags & pak::NEEDS_NATIVE16 != 0) || minor >= 6) {
+        } else if want_lower16 && matches!(kind, Some(0..=5)) && ((flags & pak::NEEDS_NATIVE16 != 0) || minor >= 6) {
             if !out.join("lower16").join(format!("{id}.dxil")).exists() {
                 todo.push(Job::Lower16(id, c));
             }
