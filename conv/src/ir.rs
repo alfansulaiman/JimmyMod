@@ -1,6 +1,5 @@
-//! The DXIL text rewrites of converter/convert.py (ABI v10), ported line for line so both produce the same
-//! LLVM text and therefore byte-identical containers. Function names, comments and the order of every edit
-//! follow convert.py; read its docstrings for the design.
+//! The DXIL text rewrites of converter/convert.py (ABI v10), adapted for SM 6.5 (DXIL 1.5)
+//! and GPUs without Native 16-bit Shader Ops (e.g., AMD Radeon RX 570 / Polaris).
 
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -11,8 +10,16 @@ pub const SCRATCH_CAP: i64 = 256 << 20; // must match kScratchCap in proxy.cpp
 const DRAW_ARGS: i64 = SCRATCH_CAP;
 const TRASH: i64 = SCRATCH_CAP + 256;
 
-const SYSTEM_GENERATED_PS_INPUTS: [&str; 8] = ["SV_PrimitiveID", "SV_SampleIndex", "SV_IsFrontFace", "SV_Coverage",
-                                               "SV_InnerCoverage", "SV_Barycentrics", "SV_ViewID", "SV_ShadingRate"];
+const SYSTEM_GENERATED_PS_INPUTS: [&str; 8] = [
+    "SV_PrimitiveID",
+    "SV_SampleIndex",
+    "SV_IsFrontFace",
+    "SV_Coverage",
+    "SV_InnerCoverage",
+    "SV_Barycentrics",
+    "SV_ViewID",
+    "SV_ShadingRate",
+];
 
 fn comp_type(c: i64) -> Option<&'static str> {
     Some(match c {
@@ -114,7 +121,6 @@ impl Module {
         i
     }
 
-    /// md_items(mod.md[md_ref(item)]): the items of the tuple an item refers to.
     fn items_of(&self, item: &str) -> Vec<String> {
         md_items(&self.md[&md_ref(item).expect("metadata reference")]).expect("metadata tuple")
     }
@@ -124,7 +130,6 @@ impl Module {
     }
 }
 
-/// Split a metadata tuple body '!{a, b, c}' into top-level items.
 fn md_items(body: &str) -> Option<Vec<String>> {
     let body = body.trim();
     if body == "null" {
@@ -173,7 +178,6 @@ pub struct SigElem {
     pub start_col: i64,
 }
 
-/// Signature element list -> elements.
 fn parse_sig_elements(m: &Module, list_ref: Option<i64>) -> Vec<SigElem> {
     let Some(lr) = list_ref else { return vec![] };
     let mut elems = Vec::new();
@@ -181,14 +185,21 @@ fn parse_sig_elements(m: &Module, list_ref: Option<i64>) -> Vec<SigElem> {
         let it = m.items_of(&r);
         let name = re!(r#"^!"(.*)"$"#).captures(&it[1]).unwrap()[1].to_string();
         let sem_idx = m.items_of(&it[4]).iter().map(|x| int_val(x)).collect();
-        elems.push(SigElem { id: int_val(&it[0]), name, comp: int_val(&it[2]), sem_idx, interp: int_val(&it[5]),
-                             rows: int_val(&it[6]), cols: int_val(&it[7]), start_row: int_val(&it[8]),
-                             start_col: int_val(&it[9]) });
+        elems.push(SigElem {
+            id: int_val(&it[0]),
+            name,
+            comp: int_val(&it[2]),
+            sem_idx,
+            interp: int_val(&it[5]),
+            rows: int_val(&it[6]),
+            cols: int_val(&it[7]),
+            start_row: int_val(&it[8]),
+            start_col: int_val(&it[9]),
+        });
     }
     elems
 }
 
-/// (entry metadata id, entry items, signature items {inputs, outputs, patch constants}).
 fn entry_info(m: &Module) -> (i64, Vec<String>, Vec<String>) {
     let ep = md_items(&format!("!{{{}}}", m.named_md("dx.entryPoints").unwrap())).unwrap();
     let eid = md_ref(&ep[0]).unwrap();
@@ -214,7 +225,9 @@ fn attr_group(m: &mut Module, want: &str) -> i64 {
             }
         }
     }
-    let n = m.lines.iter()
+    let n = m
+        .lines
+        .iter()
         .filter_map(|ln| re!(r"^attributes #(\d+)").captures(ln).map(|c| c[1].parse::<i64>().unwrap()))
         .max()
         .map_or(0, |x| x + 1);
@@ -225,8 +238,10 @@ fn attr_group(m: &mut Module, want: &str) -> i64 {
 fn ensure_type(m: &mut Module, name: &str, body: &str) {
     let prefix = format!("{name} = type");
     if !m.lines.iter().any(|ln| ln.starts_with(&prefix)) {
-        // Insert after the last existing type definition.
-        let idx = m.lines.iter().enumerate()
+        let idx = m
+            .lines
+            .iter()
+            .enumerate()
             .filter(|(_, ln)| re!(r#"^%[\w."<>, ]+ = type"#).is_match(ln))
             .map(|(k, _)| k)
             .max()
@@ -235,8 +250,6 @@ fn ensure_type(m: &mut Module, name: &str, body: &str) {
     }
 }
 
-/// The validator rejects declared but unused external functions (e.g. a store type a rewrite no longer
-/// emits): drop every declaration whose function is not called.
 fn drop_unused_decls(lines: Vec<String>) -> Vec<String> {
     let call = re!(r"@([\w.$]+)\(");
     let mut used = HashSet::new();
@@ -245,7 +258,8 @@ fn drop_unused_decls(lines: Vec<String>) -> Vec<String> {
             used.extend(call.captures_iter(ln).map(|c| c[1].to_string()));
         }
     }
-    lines.into_iter()
+    lines
+        .into_iter()
         .filter(|ln| !ln.starts_with("declare") || used.contains(&call.captures(ln).unwrap()[1]))
         .collect()
 }
@@ -258,29 +272,157 @@ fn ensure_decl(m: &mut Module, name: &str, decl: String) {
 }
 
 fn list_of(m: &Module, item: &str) -> Vec<String> {
-    if item != "null" { m.items_of(item) } else { vec![] }
+    if item != "null" {
+        m.items_of(item)
+    } else {
+        vec![]
+    }
 }
 
-/// ABI v10: declare the group offset cbuffer (b0 space999: the proxy's 3 root constants {ox, oy, oz}) in
-/// the resource list res (modified in place) and return the entry-block lines that load it into %emu.ox,
-/// %emu.oy, %emu.oz.
+/// Set DXIL validator version to 1.5 when shader model is 6.5 (required by dxil.dll).
+fn set_valver_1_5(m: &mut Module) -> R<()> {
+    if let Some(vv_node) = m.named_md("dx.valver") {
+        let vv_id = md_ref(&vv_node).unwrap();
+        let cur = m.md[&vv_id].clone();
+        if let Some(c) = re!(r"!\{i32 (\d+), i32 (\d+)\}").captures(&cur) {
+            let maj: i64 = c[1].parse().unwrap();
+            let min: i64 = c[2].parse().unwrap();
+            if (maj, min) > (1, 5) {
+                m.set_md(vv_id, "!{i32 1, i32 5}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replace SM 6.6 `createHandleFromBinding` (217) + `annotateHandle` (216) with SM 6.5 `createHandle` (57)
+/// using resource range IDs from `!dx.resources`.
+fn lower_sm66_handles(m: &mut Module) -> R<()> {
+    if !m.lines.iter().any(|ln| ln.contains("@dx.op.createHandleFromBinding") || ln.contains("@dx.op.annotateHandle")) {
+        return Ok(());
+    }
+
+    // Build lookup map: (class: 0=SRV,1=UAV,2=CBV,3=Sampler, space, lower_bound) -> range_id
+    let mut range_map: HashMap<(i64, i64, i64), i64> = HashMap::new();
+    let (_, eitems, _) = entry_info(m);
+    if let Some(res_ref) = md_ref(&eitems[3]) {
+        let res = md_items(&m.md[&res_ref]).unwrap();
+        for (cls, slot_item) in res.iter().enumerate() {
+            for entry_ref in list_of(m, slot_item) {
+                let it = m.items_of(&entry_ref);
+                if it.len() >= 6 {
+                    let range_id = int_val(&it[0]);
+                    let space = int_val(&it[3]);
+                    let lb = int_val(&it[4]);
+                    range_map.insert((cls as i64, space, lb), range_id);
+                }
+            }
+        }
+    }
+
+    ensure_type(m, "%dx.types.Handle", "{ i8* }");
+    let readnone = attr_group(m, "nounwind readnone");
+    ensure_decl(
+        m,
+        "dx.op.createHandle",
+        format!("declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #{readnone}"),
+    );
+
+    let re_chfb = re!(
+        r"^\s*(%[\w.]+)\s*=\s*call\s+%dx\.types\.Handle\s+@dx\.op\.createHandleFromBinding\(i32\s+217,\s*%dx\.types\.ResBind\s*\{\s*i32\s+(-?\d+),\s*i32\s+(-?\d+),\s*i32\s+(-?\d+),\s*i8\s+(\d+)\s*\},\s*i32\s+([^,]+),\s*i1\s+(true|false)\)"
+    );
+    let re_ann = re!(
+        r"^\s*(%[\w.]+)\s*=\s*call\s+%dx\.types\.Handle\s+@dx\.op\.annotateHandle\(i32\s+216,\s*%dx\.types\.Handle\s+(%[\w.]+),"
+    );
+
+    let mut alias_map: HashMap<String, String> = HashMap::new();
+    let mut new_lines = Vec::with_capacity(m.lines.len());
+
+    for ln in &m.lines {
+        if ln.starts_with("declare ")
+            && (ln.contains("@dx.op.createHandleFromBinding(") || ln.contains("@dx.op.annotateHandle("))
+        {
+            continue;
+        }
+        if let Some(c) = re_chfb.captures(ln) {
+            let lhs = &c[1];
+            let lb: i64 = c[2].parse().unwrap();
+            let space: i64 = c[4].parse().unwrap();
+            let cls: i64 = c[5].parse().unwrap();
+            let idx = c[6].trim();
+            let non_uniform = &c[7];
+            let range_id = *range_map
+                .get(&(cls, space, lb))
+                .ok_or_else(|| ConvertError(format!("missing resource range for class={cls} space={space} lb={lb}")))?;
+            new_lines.push(format!(
+                "  {lhs} = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 {cls}, i32 {range_id}, i32 {idx}, i1 {non_uniform})"
+            ));
+            continue;
+        }
+        if let Some(c) = re_ann.captures(ln) {
+            let dst = c[1].to_string();
+            let src = c[2].to_string();
+            let resolved = alias_map.get(&src).cloned().unwrap_or(src);
+            alias_map.insert(dst, resolved);
+            continue;
+        }
+        new_lines.push(ln.clone());
+    }
+
+    if !alias_map.is_empty() {
+        let token_re = re!(r"%[\w.]+");
+        for ln in &mut new_lines {
+            if ln.contains('%') {
+                *ln = token_re
+                    .replace_all(ln, |c: &regex::Captures| {
+                        let mut cur = c[0].to_string();
+                        while let Some(next) = alias_map.get(&cur) {
+                            cur = next.clone();
+                        }
+                        cur
+                    })
+                    .into_owned();
+            }
+        }
+    }
+
+    m.lines = drop_unused_decls(new_lines);
+    m.md = parse_md(&m.lines);
+    Ok(())
+}
+
+/// ABI v10 (SM 6.5): declare the group offset cbuffer (b0 space999) in `res` and return the entry-block
+/// lines using SM 6.5 `@dx.op.createHandle(i32 57, i8 2, ...)`.
 fn add_group_offset(m: &mut Module, res: &mut [String]) -> Vec<String> {
+    ensure_type(m, "%dx.types.Handle", "{ i8* }");
     ensure_type(m, "%dx.types.CBufRet.i32", "{ i32, i32, i32, i32 }");
     ensure_type(m, "%struct.EmuGroupOffset", "{ <3 x i32> }");
     let mut lst = list_of(m, &res[2]);
-    let nid = m.add_md(&format!("!{{i32 {}, %struct.EmuGroupOffset* undef, !\"\", i32 {EMU_SPACE}, i32 0, i32 1, \
-                                 i32 12, null}}", lst.len()));
+    let cbv_range_id = lst.len();
+    let nid = m.add_md(&format!(
+        "!{{i32 {cbv_range_id}, %struct.EmuGroupOffset* undef, !\"\", i32 {EMU_SPACE}, i32 0, i32 1, i32 12, null}}"
+    ));
     lst.push(format!("!{nid}"));
     res[2] = format!("!{}", m.add_md(&format!("!{{{}}}", lst.join(", "))));
+
+    let readnone = attr_group(m, "nounwind readnone");
     let ro = attr_group(m, "nounwind readonly");
-    ensure_decl(m, "dx.op.cbufferLoadLegacy.i32",
-                format!("declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32) #{ro}"));
+    ensure_decl(
+        m,
+        "dx.op.createHandle",
+        format!("declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #{readnone}"),
+    );
+    ensure_decl(
+        m,
+        "dx.op.cbufferLoadLegacy.i32",
+        format!("declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32) #{ro}"),
+    );
     vec![
-        format!("  %emu.hc = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind \
-                 {{ i32 0, i32 0, i32 {EMU_SPACE}, i8 2 }}, i32 0, i1 false)"),
-        "  %emu.cb = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.hc, \
-         %dx.types.ResourceProperties { i32 13, i32 12 })".into(),
-        "  %emu.o = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %emu.cb, i32 0)".into(),
+        format!(
+            "  %emu.cb = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 {cbv_range_id}, i32 0, i1 false)"
+        ),
+        "  %emu.o = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %emu.cb, i32 0)"
+            .into(),
         "  %emu.ox = extractvalue %dx.types.CBufRet.i32 %emu.o, 0".into(),
         "  %emu.oy = extractvalue %dx.types.CBufRet.i32 %emu.o, 1".into(),
         "  %emu.oz = extractvalue %dx.types.CBufRet.i32 %emu.o, 2".into(),
@@ -293,13 +435,15 @@ fn add_group_offset(m: &mut Module, res: &mut [String]) -> Vec<String> {
 
 const ALWAYS_KEPT: [&str; 3] = ["SV_POSITION", "SV_CULLDISTANCE", "SV_CLIPDISTANCE"];
 
-/// Mesh shader outputs worth storing: what the paired PS reads, plus position and clip/cull distances.
 fn kept_outputs<'a>(outputs: &'a [SigElem], ps_inputs: Option<&[SigElem]>) -> Vec<&'a SigElem> {
-    let wanted: HashSet<(String, i64)> = ps_inputs.unwrap_or_default().iter()
+    let wanted: HashSet<(String, i64)> = ps_inputs
+        .unwrap_or_default()
+        .iter()
         .filter(|e| !SYSTEM_GENERATED_PS_INPUTS.contains(&e.name.as_str()))
         .map(|e| (e.name.to_uppercase(), e.sem_idx[0]))
         .collect();
-    outputs.iter()
+    outputs
+        .iter()
         .filter(|e| {
             let n = e.name.to_uppercase();
             ALWAYS_KEPT.contains(&n.as_str()) || wanted.contains(&(n, e.sem_idx[0]))
@@ -307,13 +451,14 @@ fn kept_outputs<'a>(outputs: &'a [SigElem], ps_inputs: Option<&[SigElem]>) -> Ve
         .collect()
 }
 
-/// Bytes one row of a signature element occupies in the vertex.
 fn row_bytes(e: &SigElem) -> i64 {
-    if e.cols == 3 && e.rows > 1 { 16 } else { 4 * e.cols }
+    if e.cols == 3 && e.rows > 1 {
+        16
+    } else {
+        4 * e.cols
+    }
 }
 
-/// Vertex layout for aligned vector stores and loads (see convert.py). Returns ({sig id: byte offset},
-/// vertex_bytes).
 fn plan_layout(outputs: &[SigElem], ps_inputs: Option<&[SigElem]>) -> (HashMap<i64, i64>, i64) {
     let kept = kept_outputs(outputs, ps_inputs);
     let pick = |n: i64| kept.iter().copied().filter(|e| row_bytes(e) == n).collect::<Vec<_>>();
@@ -321,7 +466,7 @@ fn plan_layout(outputs: &[SigElem], ps_inputs: Option<&[SigElem]>) -> (HashMap<i
     let mut order: Vec<Option<&SigElem>> = b16.into_iter().map(Some).collect();
     for e in b12 {
         order.push(Some(e));
-        order.push(b4.pop_front()); // None: 4 bytes of padding
+        order.push(b4.pop_front());
     }
     order.extend(b8.into_iter().map(Some));
     order.extend(b4.into_iter().map(Some));
@@ -339,7 +484,6 @@ fn plan_layout(outputs: &[SigElem], ps_inputs: Option<&[SigElem]>) -> (HashMap<i
     (layout, (if s16 - off <= 4 { s16 } else { s8 }).max(4))
 }
 
-/// Largest power of two (<= 16) dividing both off and stride.
 fn alignment(off: i64, stride: i64) -> i64 {
     let mut a = 16;
     while a > 4 && (off % a != 0 || stride % a != 0) {
@@ -349,15 +493,20 @@ fn alignment(off: i64, stride: i64) -> i64 {
 }
 
 fn gcd(a: i64, b: i64) -> i64 {
-    if b == 0 { a.abs() } else { gcd(b, a % b) }
+    if b == 0 {
+        a.abs()
+    } else {
+        gcd(b, a % b)
+    }
 }
 
 fn label_of(ln: &str) -> Option<String> {
-    re!(r"^; <label>:(\d+)").captures(ln).or_else(|| re!(r"^([\w.$]+):").captures(ln)).map(|c| format!("%{}", &c[1]))
+    re!(r"^; <label>:(\d+)")
+        .captures(ln)
+        .or_else(|| re!(r"^([\w.$]+):").captures(ln))
+        .map(|c| format!("%{}", &c[1]))
 }
 
-/// True if the function body has exactly one call matching call_re and every path from the entry block to
-/// a return passes through its basic block.
 fn call_post_dominates(body: &[String], call_re: &Regex) -> bool {
     let mut cur = "%0".to_string();
     let mut succ: HashMap<String, Vec<String>> = HashMap::from([(cur.clone(), vec![])]);
@@ -375,17 +524,22 @@ fn call_post_dominates(body: &[String], call_re: &Regex) -> bool {
         }
         let s = ln.trim();
         if s.starts_with("br ") || s.starts_with("switch ") || s.starts_with("indirectbr ") {
-            succ.insert(cur.clone(), re!(r"label (%[\w.$]+)").captures_iter(s).map(|c| c[1].to_string()).collect());
+            succ.insert(
+                cur.clone(),
+                re!(r"label (%[\w.$]+)").captures_iter(s).map(|c| c[1].to_string()).collect(),
+            );
         } else if s.starts_with("ret") || s.starts_with("unreachable") {
             rets.insert(cur.clone());
         }
     }
-    let Some(call_block) = call_block.filter(|_| calls == 1) else { return false };
+    let Some(call_block) = call_block.filter(|_| calls == 1) else {
+        return false;
+    };
     let mut seen = HashSet::from(["%0".to_string()]);
     let mut todo = vec!["%0".to_string()];
     while let Some(b) = todo.pop() {
         if b == call_block {
-            continue; // paths through the call block are fine
+            continue;
         }
         if rets.contains(&b) {
             return false;
@@ -409,9 +563,11 @@ pub struct Meta {
 }
 
 impl Meta {
-    /// The .meta10 file the proxy reads.
     pub fn file(&self) -> String {
-        format!("{} {} {} {} {}\n", self.max_verts, self.max_prims, self.vertex_bytes, self.max_groups, self.idx_region)
+        format!(
+            "{} {} {} {} {}\n",
+            self.max_verts, self.max_prims, self.vertex_bytes, self.max_groups, self.idx_region
+        )
     }
 }
 
@@ -419,8 +575,7 @@ fn entry_fn_name(eitems: &[String]) -> String {
     re!(r"@([\w.$]+)").captures(&eitems[0]).unwrap()[1].to_string()
 }
 
-/// Mesh shader -> compute shader. index_only (ABI v7 VS mode): store no vertex outputs, only indices + draw
-/// arguments; the vertices are computed by the mesh shader itself running as the vertex shader.
+/// Mesh shader -> compute shader (SM 6.5 / DXIL 1.5).
 pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) -> R<(String, Meta, Vec<SigElem>)> {
     let mut m = Module::new(ms_ll);
     let (kind, smaj, smin) = shader_kind(&m);
@@ -441,21 +596,31 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
     if outputs.is_empty() {
         bail!("no vertex outputs");
     }
-    let (layout, vertex_bytes) = if index_only { (HashMap::new(), 0) } else { plan_layout(&outputs, ps_inputs) };
+    let (layout, vertex_bytes) = if index_only {
+        (HashMap::new(), 0)
+    } else {
+        plan_layout(&outputs, ps_inputs)
+    };
 
     let props = m.items_of(&eitems[4]);
     let (mut ms_state, mut flags, mut other_props) = (None, 0i64, vec![]);
     for pair in props.chunks(2) {
         let (tag, val) = (&pair[0], &pair[1]);
         match int_val(tag) {
-            9 => ms_state = Some(m.items_of(val)), // mesh state: {numthreads, maxVerts, maxPrims, topology, payload}
-            0 => flags = int_val(val),             // shader flags
+            9 => ms_state = Some(m.items_of(val)),
+            0 => flags = int_val(val),
             _ => other_props.extend([tag.clone(), val.clone()]),
         }
     }
-    let Some(ms_state) = ms_state else { bail!("no mesh shader state") };
-    // Compute: shader flags (+ raw/structured buffers for the scratch UAV), numthreads from the MS state.
-    let mut new_props = vec!["i32 0".to_string(), format!("i64 {}", flags | 0x10), "i32 4".into(), ms_state[0].clone()];
+    let Some(ms_state) = ms_state else {
+        bail!("no mesh shader state");
+    };
+    let mut new_props = vec![
+        "i32 0".to_string(),
+        format!("i64 {}", flags | 0x10),
+        "i32 4".into(),
+        ms_state[0].clone(),
+    ];
     new_props.extend(other_props);
     let (max_verts, max_prims) = (int_val(&ms_state[1]), int_val(&ms_state[2]));
     if int_val(&ms_state[3]) != 2 {
@@ -474,11 +639,13 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
         max_groups -= 1;
     }
 
-    // Metadata: shader model, entry (no signatures, no MS state), resources (+UAV, +CBV).
+    // Target SM 6.5 (DXIL 1.5) for AMD RX 570 compatibility.
     let sm_id = md_ref(&m.named_md("dx.shaderModel").unwrap()).unwrap();
     m.set_md(sm_id, &format!("!{{!\"cs\", i32 {smaj}, i32 5}}"))?;
+    set_valver_1_5(&mut m)?;
     let props_id = m.add_md(&format!("!{{{}}}", new_props.join(", ")));
 
+    ensure_type(&mut m, "%dx.types.Handle", "{ i8* }");
     ensure_type(&mut m, "%struct.RWByteAddressBuffer", "{ i32 }");
     ensure_type(&mut m, "%struct.ByteAddressBuffer", "{ i32 }");
     ensure_type(&mut m, "%dx.types.ResRet.i32", "{ i32, i32, i32, i32, i32 }");
@@ -493,16 +660,24 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
     };
     let mut res = md_items(&m.md[&res_ref]).unwrap();
 
-    let append_res = |m: &mut Module, res: &mut Vec<String>, slot: usize, entry: &dyn Fn(usize) -> String| {
+    let mut append_res = |m: &mut Module, res: &mut Vec<String>, slot: usize, entry: &dyn Fn(usize) -> String| -> usize {
         let mut lst = list_of(m, &res[slot]);
-        let nid = m.add_md(&entry(lst.len()));
+        let rid = lst.len();
+        let nid = m.add_md(&entry(rid));
         lst.push(format!("!{nid}"));
         res[slot] = format!("!{}", m.add_md(&format!("!{{{}}}", lst.join(", "))));
+        rid
     };
-    append_res(&mut m, &mut res, 1, &|id| format!("!{{i32 {id}, %struct.RWByteAddressBuffer* undef, !\"\", i32 {EMU_SPACE}, \
-                                                    i32 0, i32 1, i32 11, i1 false, i1 false, i1 false, null}}"));
-    append_res(&mut m, &mut res, 0, &|id| format!("!{{i32 {id}, %struct.ByteAddressBuffer* undef, !\"\", i32 {EMU_SPACE}, \
-                                                    i32 1, i32 1, i32 11, i32 0, null}}"));
+    let uav_range_id = append_res(&mut m, &mut res, 1, &|id| {
+        format!(
+            "!{{i32 {id}, %struct.RWByteAddressBuffer* undef, !\"\", i32 {EMU_SPACE}, i32 0, i32 1, i32 11, i1 false, i1 false, i1 false, null}}"
+        )
+    });
+    let srv_range_id = append_res(&mut m, &mut res, 0, &|id| {
+        format!(
+            "!{{i32 {id}, %struct.ByteAddressBuffer* undef, !\"\", i32 {EMU_SPACE}, i32 1, i32 1, i32 11, i32 0, null}}"
+        )
+    });
     let offset_lines = add_group_offset(&mut m, &mut res);
     m.set_md(res_ref, &format!("!{{{}}}", res.join(", ")))?;
     eitems[2] = "null".into();
@@ -511,36 +686,45 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
     m.set_md(eid, &format!("!{{{}}}", eitems.join(", ")))?;
     m.lines.retain(|ln| !ln.starts_with("!dx.viewIdState"));
 
-    // Unused primitive slots must hold degenerate triangles (see convert.py).
     let entry_fn = entry_fn_name(&eitems);
     let define = format!("define void @{entry_fn}()");
     let start = m.lines.iter().position(|ln| ln.starts_with(&define)).unwrap();
     let end = (start..m.lines.len()).find(|&k| m.lines[k].starts_with('}')).unwrap();
     let tail_fill = call_post_dominates(&m.lines[start + 1..end], re!(r"@dx\.op\.setMeshOutputCounts\("));
 
-    // Declarations.
     let nounwind = attr_group(&mut m, "nounwind");
     let readnone = attr_group(&mut m, "nounwind readnone");
     let readonly = attr_group(&mut m, "nounwind readonly");
-    ensure_decl(&mut m, "dx.op.rawBufferStore.i32",
-                format!("declare void @dx.op.rawBufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8, i32) #{nounwind}"));
-    ensure_decl(&mut m, "dx.op.rawBufferStore.f32",
-                format!("declare void @dx.op.rawBufferStore.f32(i32, %dx.types.Handle, i32, i32, float, float, float, float, i8, i32) #{nounwind}"));
-    ensure_decl(&mut m, "dx.op.rawBufferLoad.i32",
-                format!("declare %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32, %dx.types.Handle, i32, i32, i8, i32) #{readonly}"));
+    ensure_decl(
+        &mut m,
+        "dx.op.createHandle",
+        format!("declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #{readnone}"),
+    );
+    ensure_decl(
+        &mut m,
+        "dx.op.rawBufferStore.i32",
+        format!("declare void @dx.op.rawBufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8, i32) #{nounwind}"),
+    );
+    ensure_decl(
+        &mut m,
+        "dx.op.rawBufferStore.f32",
+        format!("declare void @dx.op.rawBufferStore.f32(i32, %dx.types.Handle, i32, i32, float, float, float, float, i8, i32) #{nounwind}"),
+    );
+    ensure_decl(
+        &mut m,
+        "dx.op.rawBufferLoad.i32",
+        format!("declare %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32, %dx.types.Handle, i32, i32, i8, i32) #{readonly}"),
+    );
     ensure_decl(&mut m, "dx.op.groupId.i32", format!("declare i32 @dx.op.groupId.i32(i32, i32) #{readnone}"));
-    ensure_decl(&mut m, "dx.op.flattenedThreadIdInGroup.i32",
-                format!("declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #{readnone}"));
+    ensure_decl(
+        &mut m,
+        "dx.op.flattenedThreadIdInGroup.i32",
+        format!("declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #{readnone}"),
+    );
     if !tail_fill {
         let nodup = attr_group(&mut m, "noduplicate nounwind");
         ensure_decl(&mut m, "dx.op.barrier", format!("declare void @dx.op.barrier(i32, i32) #{nodup}"));
     }
-    ensure_decl(&mut m, "dx.op.createHandleFromBinding",
-                format!("declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1) #{readnone}"));
-    ensure_decl(&mut m, "dx.op.annotateHandle",
-                format!("declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties) #{readnone}"));
-    ensure_type(&mut m, "%dx.types.ResBind", "{ i32, i32, i32, i8 }");
-    ensure_type(&mut m, "%dx.types.ResourceProperties", "{ i32, i32 }");
     m.lines.retain(|ln| !re!(r"^declare .*@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput)").is_match(ln));
 
     let by_id: HashMap<i64, &SigElem> = outputs.iter().map(|e| (e.id, e)).collect();
@@ -551,9 +735,13 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
         format!("%emu.t{counter}")
     };
 
-    /// Emit base + const + sum(dyn) and return the value name.
-    fn addr_expr(lines: &mut Vec<String>, tmp: &mut dyn FnMut() -> String, base: &str, parts_const: i64,
-                 parts_dyn: &[String]) -> String {
+    fn addr_expr(
+        lines: &mut Vec<String>,
+        tmp: &mut dyn FnMut() -> String,
+        base: &str,
+        parts_const: i64,
+        parts_dyn: &[String],
+    ) -> String {
         let mut cur = base.to_string();
         for d in parts_dyn {
             let t = tmp();
@@ -570,7 +758,6 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
 
     let fill_steps = (max_prims + nthreads - 1) / nthreads;
 
-    // Store a degenerate triangle into every primitive slot p of this group with lo <= p < maxPrims.
     let degenerate_fill = |tag: &str, lo: Option<&str>| -> Vec<String> {
         let mut lines = vec![];
         for j in 0..fill_steps {
@@ -594,8 +781,9 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
                     format!("  %emu.{tag}a{j} = select i1 {cond}, i32 %emu.{tag}a{j}y, i32 {TRASH}"),
                 ]);
             }
-            lines.push(format!("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 %emu.{tag}a{j}, \
-                                i32 undef, i32 %emu.gv, i32 %emu.gv, i32 %emu.gv, i32 undef, i8 7, i32 4)"));
+            lines.push(format!(
+                "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 %emu.{tag}a{j}, i32 undef, i32 %emu.gv, i32 %emu.gv, i32 %emu.gv, i32 undef, i8 7, i32 4)"
+            ));
             if lo.is_some() {
                 lines.push(format!("  br label %emu.{tag}n{j}"));
                 lines.push(format!("emu.{tag}n{j}:"));
@@ -604,8 +792,6 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
         lines
     };
 
-    // Vertex output stores of one basic block are collected per (element, row, vertex), in first-seen order,
-    // and emitted as vector stores (one per run of consecutive components) before the next other instruction.
     type Pending = Vec<((i64, String, String), std::collections::BTreeMap<i64, (String, String)>)>;
     let mut pending: Pending = vec![];
 
@@ -635,8 +821,14 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
                 for c in &run {
                     let (ty, val) = &comps[c];
                     let sv = match ty.as_str() {
-                        "f32" => { st = "f32"; val.clone() }
-                        "i32" => { st = "i32"; val.clone() }
+                        "f32" => {
+                            st = "f32";
+                            val.clone()
+                        }
+                        "i32" => {
+                            st = "i32";
+                            val.clone()
+                        }
                         "f16" => {
                             let sv = tmp();
                             out.push(format!("  {sv} = fpext half {val} to float"));
@@ -659,15 +851,17 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
                 vals.extend(std::iter::repeat_n("undef".to_string(), 4 - n));
                 let ops = vals.iter().map(|v| format!("{vt} {v}")).collect::<Vec<_>>().join(", ");
                 let al = alignment(cnst + run[0] * 4, row_align);
-                out.push(format!("  call void @dx.op.rawBufferStore.{st}(i32 140, %dx.types.Handle %emu.uav, i32 {a}, \
-                                  i32 undef, {ops}, i8 {}, i32 {al})", (1 << run.len()) - 1));
+                out.push(format!(
+                    "  call void @dx.op.rawBufferStore.{st}(i32 140, %dx.types.Handle %emu.uav, i32 {a}, i32 undef, {ops}, i8 {}, i32 {al})",
+                    (1 << run.len()) - 1
+                ));
             }
         }
         Ok(())
     };
 
     let mut in_main = false;
-    let mut cur_block = "%emu.cont".to_string(); // the original entry block %0 is emitted as %emu.cont
+    let mut cur_block = "%emu.cont".to_string();
     let mut split_block: Option<String> = None;
     let lines = std::mem::take(&mut m.lines);
     for ln in &lines {
@@ -675,16 +869,14 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
             in_main = true;
             out.push(ln.clone());
             out.extend([
-                format!("  %emu.hu = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind \
-                         {{ i32 0, i32 0, i32 {EMU_SPACE}, i8 1 }}, i32 0, i1 false)"),
-                "  %emu.uav = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.hu, \
-                 %dx.types.ResourceProperties { i32 4107, i32 0 })".into(),
-                format!("  %emu.ha = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind \
-                         {{ i32 1, i32 1, i32 {EMU_SPACE}, i8 0 }}, i32 1, i1 false)"),
-                "  %emu.args = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.ha, \
-                 %dx.types.ResourceProperties { i32 11, i32 0 })".into(),
-                "  %emu.d = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle %emu.args, \
-                 i32 0, i32 undef, i8 7, i32 4)".into(),
+                format!(
+                    "  %emu.uav = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 {uav_range_id}, i32 0, i1 false)"
+                ),
+                format!(
+                    "  %emu.args = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 {srv_range_id}, i32 1, i1 false)"
+                ),
+                "  %emu.d = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle %emu.args, i32 0, i32 undef, i8 7, i32 4)"
+                    .into(),
                 "  %emu.dimx = extractvalue %dx.types.ResRet.i32 %emu.d, 0".into(),
                 "  %emu.dimy = extractvalue %dx.types.ResRet.i32 %emu.d, 1".into(),
                 "  %emu.dimz = extractvalue %dx.types.ResRet.i32 %emu.d, 2".into(),
@@ -704,18 +896,14 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
                 format!("  %emu.gv = mul i32 %emu.g, {max_verts}"),
                 "  %emu.tid = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)".into(),
             ]);
-            // Scratch addressing above stays chunk-local; the game's own group/dispatch thread ids get the
-            // chunk's offset (see add_group_offset).
             out.extend(offset_lines.iter().cloned());
             for (a, n) in "xyz".chars().zip(&tdims) {
                 out.push(format!("  %emu.t{a} = mul i32 %emu.o{a}, {n}"));
             }
             if !tail_fill {
-                // Fallback: pre-fill every primitive slot with a degenerate triangle, then a group barrier.
                 out.extend(degenerate_fill("pf", None));
                 out.push("  call void @dx.op.barrier(i32 80, i32 3)".into());
             }
-            // Group 0 thread 0 writes the DrawIndexed arguments for the whole draw.
             out.extend([
                 "  %emu.w0 = or i32 %emu.g, %emu.tid".into(),
                 "  %emu.w = icmp eq i32 %emu.w0, 0".into(),
@@ -726,10 +914,13 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
                 format!("  %emu.n2 = icmp ult i32 %emu.n1, {max_groups}"),
                 format!("  %emu.n3 = select i1 %emu.n2, i32 %emu.n1, i32 {max_groups}"),
                 format!("  %emu.ic = mul i32 %emu.n3, {}", max_prims * 3),
-                format!("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {DRAW_ARGS}, i32 undef, \
-                         i32 %emu.ic, i32 1, i32 0, i32 0, i8 15, i32 4)"),
-                format!("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {}, \
-                         i32 undef, i32 0, i32 undef, i32 undef, i32 undef, i8 1, i32 4)", DRAW_ARGS + 16),
+                format!(
+                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {DRAW_ARGS}, i32 undef, i32 %emu.ic, i32 1, i32 0, i32 0, i8 15, i32 4)"
+                ),
+                format!(
+                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {}, i32 undef, i32 0, i32 undef, i32 undef, i32 undef, i8 1, i32 4)",
+                    DRAW_ARGS + 16
+                ),
                 "  br label %emu.cont".into(),
                 "emu.cont:".into(),
             ]);
@@ -748,31 +939,43 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
         }
         let mut ln = ln.clone();
         if ln.contains(" = phi ") {
-            // The original entry block (implicitly %0) is now %emu.cont.
-            ln = re!(r"(\[ [^\[\]]+, )%0 \]").replace_all(&ln, "${1}%emu.cont ]").into_owned();
+            ln = re!(r"(\[ [^\[\]]+, )%0 \]")
+                .replace_all(&ln, "${1}%emu.cont ]")
+                .into_owned();
         }
 
-        let code = if ln.contains("@dx.op.") { ln.split(';').next().unwrap().trim_end().to_string() } else { ln.clone() };
-        if let Some(c) = re!(r"^\s*(%[\w.]+) = call i32 @dx\.op\.(groupId|threadId)\.i32\(i32 (?:94|93), i32 ([012])\)$")
-            .captures(&code)
-        {
+        let code = if ln.contains("@dx.op.") {
+            ln.split(';').next().unwrap().trim_end().to_string()
+        } else {
+            ln.clone()
+        };
+        if let Some(c) = re!(r"^\s*(%[\w.]+) = call i32 @dx\.op\.(groupId|threadId)\.i32\(i32 (?:94|93), i32 ([012])\)$").captures(&code) {
             let (lhs, op, comp) = (&c[1], &c[2], c[3].parse::<usize>().unwrap());
             let (raw, a) = (tmp(), &"xyz"[comp..comp + 1]);
-            out.push(format!("  {raw} = call i32 @dx.op.{op}.i32(i32 {}, i32 {comp})", if op == "groupId" { 94 } else { 93 }));
-            out.push(format!("  {lhs} = add i32 {raw}, %emu.{}{a}", if op == "groupId" { "o" } else { "t" }));
+            out.push(format!(
+                "  {raw} = call i32 @dx.op.{op}.i32(i32 {}, i32 {comp})",
+                if op == "groupId" { 94 } else { 93 }
+            ));
+            out.push(format!(
+                "  {lhs} = add i32 {raw}, %emu.{}{a}",
+                if op == "groupId" { "o" } else { "t" }
+            ));
             continue;
         }
-        if let Some(c) = re!(r"^\s*call void @dx\.op\.storeVertexOutput\.(\w+)\(i32 171, i32 (\d+), i32 ([^,]+), i8 (\d+), (\w+) ([^,]+), i32 ([^)]+)\)$")
-            .captures(&code)
+        if let Some(c) = re!(
+            r"^\s*call void @dx\.op\.storeVertexOutput\.(\w+)\(i32 171, i32 (\d+), i32 ([^,]+), i8 (\d+), (\w+) ([^,]+), i32 ([^)]+)\)$"
+        )
+        .captures(&code)
         {
             let sig_id: i64 = c[2].parse().unwrap();
             if layout.contains_key(&sig_id) {
-                // else never read by the paired PS: drop the store (and its math)
                 let key = (sig_id, c[3].to_string(), c[7].to_string());
                 let col: i64 = c[4].parse().unwrap();
                 let v = (c[1].to_string(), c[6].to_string());
                 match pending.iter_mut().find(|(k, _)| *k == key) {
-                    Some((_, comps)) => { comps.insert(col, v); }
+                    Some((_, comps)) => {
+                        comps.insert(col, v);
+                    }
                     None => pending.push((key, std::collections::BTreeMap::from([(col, v)]))),
                 }
             }
@@ -780,15 +983,16 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
         }
         flush_stores(&mut out, &mut tmp, &mut pending)?;
         if let Some(c) = re!(r"^\s*call void @dx\.op\.setMeshOutputCounts\(i32 168, i32 ([^,]+), i32 ([^)]+)\)$").captures(&code) {
-            // Counts are implied by the degenerate slots: fill [numPrims, maxPrims) here (see tail_fill).
             if tail_fill {
                 out.extend(degenerate_fill("tf", Some(&c[2])));
-                split_block = Some(cur_block.clone()); // its terminator now sits in %emu.tfn<last>
+                split_block = Some(cur_block.clone());
             }
             continue;
         }
-        if let Some(c) = re!(r"^\s*call void @dx\.op\.emitIndices\(i32 169, i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^)]+)\)$")
-            .captures(&code)
+        if let Some(c) = re!(
+            r"^\s*call void @dx\.op\.emitIndices\(i32 169, i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^)]+)\)$"
+        )
+        .captures(&code)
         {
             let t = tmp();
             out.push(format!("  {t} = mul i32 {}, 12", &c[1]));
@@ -799,8 +1003,10 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
                 out.push(format!("  {g} = add i32 {v}, %emu.gv"));
                 gvs.push(g);
             }
-            out.push(format!("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {a}, i32 undef, \
-                              i32 {}, i32 {}, i32 {}, i32 undef, i8 7, i32 4)", gvs[0], gvs[1], gvs[2]));
+            out.push(format!(
+                "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {a}, i32 undef, i32 {}, i32 {}, i32 {}, i32 undef, i8 7, i32 4)",
+                gvs[0], gvs[1], gvs[2]
+            ));
             continue;
         }
         if re!(r"@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput)").is_match(&code) {
@@ -810,8 +1016,6 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
     }
 
     if let Some(split) = split_block {
-        // Successors of the split block name it as a phi predecessor; the edge now comes from the last
-        // continuation block.
         let cont = format!("%emu.tfn{}", fill_steps - 1);
         let re = Regex::new(&format!(r"(\[ [^\[\]]+, ){} \]", regex::escape(&split))).unwrap();
         for ln in out.iter_mut() {
@@ -821,7 +1025,16 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
         }
     }
     m.lines = drop_unused_decls(out);
-    let meta = Meta { max_verts, max_prims, vertex_bytes, max_groups, idx_region, layout };
+    m.md = parse_md(&m.lines);
+    lower_sm66_handles(&mut m)?;
+    let meta = Meta {
+        max_verts,
+        max_prims,
+        vertex_bytes,
+        max_groups,
+        idx_region,
+        layout,
+    };
     Ok((m.text(), meta, outputs))
 }
 
@@ -833,11 +1046,13 @@ const THREAD_ID_OPS: &str = r"@dx\.op\.(threadIdInGroup|flattenedThreadIdInGroup
 
 fn ms_state_of(m: &Module, eitems: &[String]) -> R<Vec<String>> {
     let props = m.items_of(&eitems[4]);
-    props.chunks(2).find(|p| int_val(&p[0]) == 9).map(|p| m.items_of(&p[1]))
+    props
+        .chunks(2)
+        .find(|p| int_val(&p[0]) == 9)
+        .map(|p| m.items_of(&p[1]))
         .ok_or_else(|| ConvertError("no mesh shader state".into()))
 }
 
-/// None if the mesh shader can run as a vertex shader, else the reason it cannot (see convert.py).
 pub fn vs_mode_blocker(ms_ll: &str) -> R<Option<String>> {
     let m = Module::new(ms_ll);
     let (_, eitems, sig) = entry_info(&m);
@@ -869,17 +1084,19 @@ pub fn vs_mode_blocker(ms_ll: &str) -> R<Option<String>> {
         tids.insert(c.get(1).unwrap().as_str());
     }
     let vis: Vec<&str> = re!(r"@dx\.op\.storeVertexOutput\.\w+\(i32 171, [^)]*, i32 (%[\w.]+|\d+)\)")
-        .captures_iter(ms_ll).map(|c| c.get(1).unwrap().as_str()).collect();
+        .captures_iter(ms_ll)
+        .map(|c| c.get(1).unwrap().as_str())
+        .collect();
     if vis.is_empty() || vis.iter().any(|v| !tids.contains(v)) {
         return Ok(Some("vertex outputs not indexed by the thread id".into()));
     }
     Ok(None)
 }
 
-/// The mesh shader as a vertex shader for one vertex (see convert.py convert_ms_to_vs).
+/// The mesh shader as a vertex shader for one vertex (SM 6.5 / DXIL 1.5).
 pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
     let mut m = Module::new(ms_ll);
-    let (_, smaj, smin) = shader_kind(&m);
+    let (_, smaj, _) = shader_kind(&m);
     let (eid, mut eitems, sig) = entry_info(&m);
     let props = m.items_of(&eitems[4]);
     let (mut new_props, mut ms_state, mut flags) = (vec![], None, 0i64);
@@ -890,7 +1107,9 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
             _ => new_props.extend([p[0].clone(), p[1].clone()]),
         }
     }
-    let Some(ms_state) = ms_state else { bail!("no mesh shader state") };
+    let Some(ms_state) = ms_state else {
+        bail!("no mesh shader state");
+    };
     let max_verts = int_val(&ms_state[1]);
     let nthreads = int_val(&m.items_of(&ms_state[0])[0]);
     let mut np = vec!["i32 0".to_string(), format!("i64 {}", flags | 0x10)];
@@ -899,16 +1118,19 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
 
     let sm_id = md_ref(&m.named_md("dx.shaderModel").unwrap()).unwrap();
     m.set_md(sm_id, &format!("!{{!\"vs\", i32 {smaj}, i32 5}}"))?;
+    set_valver_1_5(&mut m)?;
     let mask = m.add_md("!{i32 3, i32 1}");
     let semidx = m.add_md("!{i32 0}");
-    let vid = m.add_md(&format!("!{{i32 0, !\"SV_VertexID\", i8 5, i8 1, !{semidx}, i8 0, i32 1, i8 1, i32 0, i8 0, !{mask}}}"));
+    let vid = m.add_md(&format!(
+        "!{{i32 0, !\"SV_VertexID\", i8 5, i8 1, !{semidx}, i8 0, i32 1, i8 1, i32 0, i8 0, !{mask}}}"
+    ));
     let inputs = m.add_md(&format!("!{{!{vid}}}"));
     let sig_id = m.add_md(&format!("!{{!{inputs}, {}, null}}", sig[1]));
 
+    ensure_type(&mut m, "%dx.types.Handle", "{ i8* }");
     ensure_type(&mut m, "%struct.ByteAddressBuffer", "{ i32 }");
     ensure_type(&mut m, "%dx.types.ResRet.i32", "{ i32, i32, i32, i32, i32 }");
-    ensure_type(&mut m, "%dx.types.ResBind", "{ i32, i32, i32, i8 }");
-    ensure_type(&mut m, "%dx.types.ResourceProperties", "{ i32, i32 }");
+
     let res_ref = match md_ref(&eitems[3]) {
         Some(r) => r,
         None => {
@@ -919,8 +1141,10 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
     };
     let mut res = md_items(&m.md[&res_ref]).unwrap();
     let mut lst = list_of(&m, &res[0]);
-    let nid = m.add_md(&format!("!{{i32 {}, %struct.ByteAddressBuffer* undef, !\"\", i32 {EMU_SPACE}, i32 1, i32 1, \
-                                 i32 11, i32 0, null}}", lst.len()));
+    let srv_range_id = lst.len();
+    let nid = m.add_md(&format!(
+        "!{{i32 {srv_range_id}, %struct.ByteAddressBuffer* undef, !\"\", i32 {EMU_SPACE}, i32 1, i32 1, i32 11, i32 0, null}}"
+    ));
     lst.push(format!("!{nid}"));
     res[0] = format!("!{}", m.add_md(&format!("!{{{}}}", lst.join(", "))));
     let offset_lines = add_group_offset(&mut m, &mut res);
@@ -934,15 +1158,25 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
     let nounwind = attr_group(&mut m, "nounwind");
     let readnone = attr_group(&mut m, "nounwind readnone");
     let readonly = attr_group(&mut m, "nounwind readonly");
-    ensure_decl(&mut m, "dx.op.loadInput.i32", format!("declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #{readnone}"));
-    ensure_decl(&mut m, "dx.op.rawBufferLoad.i32",
-                format!("declare %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32, %dx.types.Handle, i32, i32, i8, i32) #{readonly}"));
-    ensure_decl(&mut m, "dx.op.createHandleFromBinding",
-                format!("declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1) #{readnone}"));
-    ensure_decl(&mut m, "dx.op.annotateHandle",
-                format!("declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties) #{readnone}"));
-    let tys: BTreeSet<&str> = re!(r"@dx\.op\.storeVertexOutput\.(\w+)\(").captures_iter(ms_ll)
-        .map(|c| c.get(1).unwrap().as_str()).collect();
+    ensure_decl(
+        &mut m,
+        "dx.op.createHandle",
+        format!("declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #{readnone}"),
+    );
+    ensure_decl(
+        &mut m,
+        "dx.op.loadInput.i32",
+        format!("declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #{readnone}"),
+    );
+    ensure_decl(
+        &mut m,
+        "dx.op.rawBufferLoad.i32",
+        format!("declare %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32, %dx.types.Handle, i32, i32, i8, i32) #{readonly}"),
+    );
+    let tys: BTreeSet<&str> = re!(r"@dx\.op\.storeVertexOutput\.(\w+)\(")
+        .captures_iter(ms_ll)
+        .map(|c| c.get(1).unwrap().as_str())
+        .collect();
     for ty in tys {
         let llty = match ty {
             "f32" => "float",
@@ -951,12 +1185,17 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
             "i16" => "i16",
             _ => bail!("storeVertexOutput.{ty} unsupported"),
         };
-        ensure_decl(&mut m, &format!("dx.op.storeOutput.{ty}"),
-                    format!("declare void @dx.op.storeOutput.{ty}(i32, i32, i32, i8, {llty}) #{nounwind}"));
+        ensure_decl(
+            &mut m,
+            &format!("dx.op.storeOutput.{ty}"),
+            format!("declare void @dx.op.storeOutput.{ty}(i32, i32, i32, i8, {llty}) #{nounwind}"),
+        );
     }
     let decl_tid = Regex::new(&format!("^declare .*{THREAD_ID_OPS}")).unwrap();
-    m.lines.retain(|ln| !(re!(r"^declare .*@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput)").is_match(ln)
-                          || decl_tid.is_match(ln)));
+    m.lines.retain(|ln| {
+        !(re!(r"^declare .*@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput)").is_match(ln)
+            || decl_tid.is_match(ln))
+    });
 
     let call_tid = Regex::new(&format!(r"^\s*(%[\w.]+) = call i32 {THREAD_ID_OPS}\(i32 (\d+)(?:, i32 (\d+))?\)$")).unwrap();
     let left = Regex::new(&format!(r"@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput)|{THREAD_ID_OPS}")).unwrap();
@@ -970,12 +1209,11 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
                 "  %emu.vid = call i32 @dx.op.loadInput.i32(i32 4, i32 0, i32 0, i8 0, i32 undef)".to_string(),
                 format!("  %emu.g = udiv i32 %emu.vid, {max_verts}"),
                 format!("  %emu.t = urem i32 %emu.vid, {max_verts}"),
-                format!("  %emu.ha = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind \
-                         {{ i32 1, i32 1, i32 {EMU_SPACE}, i8 0 }}, i32 1, i1 false)"),
-                "  %emu.args = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.ha, \
-                 %dx.types.ResourceProperties { i32 11, i32 0 })".into(),
-                "  %emu.d = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle %emu.args, \
-                 i32 0, i32 undef, i8 3, i32 4)".into(),
+                format!(
+                    "  %emu.args = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 {srv_range_id}, i32 1, i1 false)"
+                ),
+                "  %emu.d = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle %emu.args, i32 0, i32 undef, i8 3, i32 4)"
+                    .into(),
                 "  %emu.dimx = extractvalue %dx.types.ResRet.i32 %emu.d, 0".into(),
                 "  %emu.dimy = extractvalue %dx.types.ResRet.i32 %emu.d, 1".into(),
                 "  %emu.cx = urem i32 %emu.g, %emu.dimx".into(),
@@ -985,7 +1223,6 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
             ]);
             out.extend(offset_lines.iter().cloned());
             out.extend([
-                // Chunk-local group coordinates (G, the dims) plus the chunk's offset: the game's SV_GroupID.
                 "  %emu.gx = add i32 %emu.cx, %emu.ox".to_string(),
                 "  %emu.gy = add i32 %emu.cy, %emu.oy".into(),
                 "  %emu.gz = add i32 %emu.cz, %emu.oz".into(),
@@ -1001,7 +1238,11 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
             out.push(ln.clone());
             continue;
         }
-        let code = if ln.contains("@dx.op.") { ln.split(';').next().unwrap().trim_end().to_string() } else { ln.clone() };
+        let code = if ln.contains("@dx.op.") {
+            ln.split(';').next().unwrap().trim_end().to_string()
+        } else {
+            ln.clone()
+        };
         if let Some(c) = call_tid.captures(&code) {
             let c_ = c.get(4).map_or(0, |v| v.as_str().parse::<usize>().unwrap());
             let src: &[&str] = match &c[2] {
@@ -1016,11 +1257,15 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
         if re!(r"^\s*call void @dx\.op\.(setMeshOutputCounts|emitIndices)\(").is_match(&code) {
             continue;
         }
-        if let Some(c) = re!(r"^\s*call void @dx\.op\.storeVertexOutput\.(\w+)\(i32 171, i32 (\d+), i32 ([^,]+), i8 (\d+), (\w+) ([^,]+), i32 ([^)]+)\)$")
-            .captures(&code)
+        if let Some(c) = re!(
+            r"^\s*call void @dx\.op\.storeVertexOutput\.(\w+)\(i32 171, i32 (\d+), i32 ([^,]+), i8 (\d+), (\w+) ([^,]+), i32 ([^)]+)\)$"
+        )
+        .captures(&code)
         {
-            out.push(format!("  call void @dx.op.storeOutput.{}(i32 5, i32 {}, i32 {}, i8 {}, {} {})",
-                             &c[1], &c[2], &c[3], &c[4], &c[5], &c[6]));
+            out.push(format!(
+                "  call void @dx.op.storeOutput.{}(i32 5, i32 {}, i32 {}, i8 {}, {} {})",
+                &c[1], &c[2], &c[3], &c[4], &c[5], &c[6]
+            ));
             continue;
         }
         if left.is_match(&code) {
@@ -1029,6 +1274,8 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
         out.push(ln.clone());
     }
     m.lines = drop_unused_decls(out);
+    m.md = parse_md(&m.lines);
+    lower_sm66_handles(&mut m)?;
     Ok(m.text())
 }
 
@@ -1037,11 +1284,16 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
 // ------------------------------------------------------------------------------------------------
 
 fn hlsl_type(comp: i64, cols: i64) -> R<String> {
-    let Some(base) = comp_type(comp) else { bail!("unsupported component type {comp}") };
-    Ok(if cols == 1 { base.to_string() } else { format!("{base}{cols}") })
+    let Some(base) = comp_type(comp) else {
+        bail!("unsupported component type {comp}");
+    };
+    Ok(if cols == 1 {
+        base.to_string()
+    } else {
+        format!("{base}{cols}")
+    })
 }
 
-/// HLSL for the pass-through VS. ps_inputs None -> depth-only (position + cull distance).
 pub fn gen_vs(meta: &Meta, ms_outputs: &[SigElem], ps_inputs: Option<&[SigElem]>) -> R<String> {
     let mut ms_by_sem: HashMap<(String, i64), &SigElem> = HashMap::new();
     for e in ms_outputs {
@@ -1050,17 +1302,20 @@ pub fn gen_vs(meta: &Meta, ms_outputs: &[SigElem], ps_inputs: Option<&[SigElem]>
         }
     }
     let wanted: Vec<SigElem> = match ps_inputs {
-        None => ms_outputs.iter()
-            .filter(|e| ["SV_POSITION", "SV_CULLDISTANCE", "SV_CLIPDISTANCE"].contains(&e.name.to_uppercase().as_str()))
+        None => ms_outputs
+            .iter()
+            .filter(|e| {
+                ["SV_POSITION", "SV_CULLDISTANCE", "SV_CLIPDISTANCE"].contains(&e.name.to_uppercase().as_str())
+            })
             .cloned()
             .collect(),
         Some(ps) => {
-            let mut w: Vec<SigElem> = ps.iter()
+            let mut w: Vec<SigElem> = ps
+                .iter()
                 .filter(|e| !SYSTEM_GENERATED_PS_INPUTS.contains(&e.name.as_str()))
                 .cloned()
                 .collect();
             let names: HashSet<String> = w.iter().map(|e| e.name.to_uppercase()).collect();
-            // Keep culling/clipping semantics even if the PS does not read them; position is mandatory.
             for e in ms_outputs {
                 let n = e.name.to_uppercase();
                 if ["SV_CULLDISTANCE", "SV_CLIPDISTANCE", "SV_POSITION"].contains(&n.as_str()) && !names.contains(&n) {
@@ -1071,13 +1326,23 @@ pub fn gen_vs(meta: &Meta, ms_outputs: &[SigElem], ps_inputs: Option<&[SigElem]>
         }
     };
     let stride = meta.vertex_bytes;
-    let unit = if stride % 16 == 0 { 16 } else if stride % 8 == 0 { 8 } else { 4 };
+    let unit = if stride % 16 == 0 {
+        16
+    } else if stride % 8 == 0 {
+        8
+    } else {
+        4
+    };
     let n = unit / 4;
     let mut rows = BTreeSet::new();
     let mut comp = |byte: i64| -> String {
         let (r, lane) = (byte / unit, (byte % unit) / 4);
         rows.insert(r);
-        if n == 1 { format!("r{r}") } else { format!("r{r}.{}", &"xyzw"[lane as usize..lane as usize + 1]) }
+        if n == 1 {
+            format!("r{r}")
+        } else {
+            format!("r{r}.{}", &"xyzw"[lane as usize..lane as usize + 1])
+        }
     };
     let (mut fields, mut reads) = (vec![], vec![]);
     for (i, e) in wanted.iter().enumerate() {
@@ -1086,7 +1351,11 @@ pub fn gen_vs(meta: &Meta, ms_outputs: &[SigElem], ps_inputs: Option<&[SigElem]>
         }
         let si = e.sem_idx[0];
         let sv = e.name.to_uppercase().starts_with("SV_");
-        let sem = if !sv || si != 0 { format!("{}{si}", e.name) } else { e.name.clone() };
+        let sem = if !sv || si != 0 {
+            format!("{}{si}", e.name)
+        } else {
+            e.name.clone()
+        };
         let ty = hlsl_type(e.comp, e.cols)?;
         let interp = interp_name(e.interp);
         fields.push(format!("    {interp} {ty} f{i} : {sem};").replace("     ", "    "));
@@ -1096,14 +1365,22 @@ pub fn gen_vs(meta: &Meta, ms_outputs: &[SigElem], ps_inputs: Option<&[SigElem]>
         };
         let off = meta.layout[&me.id];
         let comps: Vec<String> = (0..e.cols).map(|k| comp(off + 4 * k)).collect();
-        let vec = if e.cols == 1 { comps[0].clone() } else { format!("uint{}({})", e.cols, comps.join(", ")) };
+        let vec = if e.cols == 1 {
+            comps[0].clone()
+        } else {
+            format!("uint{}({})", e.cols, comps.join(", "))
+        };
         match comp_type(e.comp).unwrap() {
             "float" | "min16float" => reads.push(format!("    o.f{i} = ({ty})asfloat({vec});")),
             "int" | "min16int" => reads.push(format!("    o.f{i} = ({ty})asint({vec});")),
             _ => reads.push(format!("    o.f{i} = ({ty})({vec});")),
         }
     }
-    let row_ty = if n == 1 { "uint".to_string() } else { format!("uint{n}") };
+    let row_ty = if n == 1 {
+        "uint".to_string()
+    } else {
+        format!("uint{n}")
+    };
     let loads: Vec<String> = rows.iter().map(|r| format!("    {row_ty} r{r} = Emu[vb + {r}];")).collect();
     Ok(format!(
         "// Generated by meshemu converter (ABI v5).\n\
@@ -1121,14 +1398,19 @@ pub fn gen_vs(meta: &Meta, ms_outputs: &[SigElem], ps_inputs: Option<&[SigElem]>
          {}\n\
          \x20   return o;\n\
          }}\n",
-        fields.join("\n"), meta.idx_region / unit, stride / unit, loads.join("\n"), reads.join("\n")))
+        fields.join("\n"),
+        meta.idx_region / unit,
+        stride / unit,
+        loads.join("\n"),
+        reads.join("\n")
+    ))
 }
 
-/// VS outputs must sit at the same rows/cols as the PS inputs they feed.
 pub fn check_linkage(vs_ll: &str, ps_ll: &str) -> Vec<String> {
     let vs = Module::new(vs_ll);
     let (_, _, vsig) = entry_info(&vs);
-    let vouts: HashMap<(String, Vec<i64>), SigElem> = parse_sig_elements(&vs, md_ref(&vsig[1])).into_iter()
+    let vouts: HashMap<(String, Vec<i64>), SigElem> = parse_sig_elements(&vs, md_ref(&vsig[1]))
+        .into_iter()
         .map(|e| ((e.name.to_uppercase(), e.sem_idx.clone()), e))
         .collect();
     let ps = Module::new(ps_ll);
@@ -1141,14 +1423,15 @@ pub fn check_linkage(vs_ll: &str, ps_ll: &str) -> Vec<String> {
         match vouts.get(&(e.name.to_uppercase(), e.sem_idx.clone())) {
             None => problems.push(format!("{}{:?} missing", e.name, e.sem_idx)),
             Some(v) if (v.start_row, v.start_col) != (e.start_row, e.start_col) => problems.push(format!(
-                "{}{:?} at {}.{} vs PS {}.{}", e.name, e.sem_idx, v.start_row, v.start_col, e.start_row, e.start_col)),
+                "{}{:?} at {}.{} vs PS {}.{}",
+                e.name, e.sem_idx, v.start_row, v.start_col, e.start_row, e.start_col
+            )),
             _ => {}
         }
     }
     problems
 }
 
-/// Input signature of a pixel shader (for kept_outputs / gen_vs).
 pub fn ps_inputs(ps_ll: &str) -> Vec<SigElem> {
     let pm = Module::new(ps_ll);
     let (_, _, psig) = entry_info(&pm);
@@ -1156,100 +1439,216 @@ pub fn ps_inputs(ps_ll: &str) -> Vec<SigElem> {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Native 16-bit lowering (GPUs without Native16BitShaderOps, e.g. Pascal)
+// Full 16-bit promotion & SM 6.6 -> SM 6.5 lowering (for AMD RX 570 / Polaris)
 // ------------------------------------------------------------------------------------------------
 
-const LOWER16_LOADS: [&str; 10] = ["bufferLoad", "textureLoad", "sample", "sampleLevel", "sampleGrad", "sampleBias",
-                                   "sampleCmp", "sampleCmpLevelZero", "textureGather", "textureGatherCmp"];
-
-/// 16-bit-float loads from typed resources become 32-bit loads (see convert.py lower_native16). Anything else
-/// 16-bit is an error. Returns ll unchanged when the shader has no 16-bit types.
+/// Promotes all native 16-bit (`half` -> `float`, `i16` -> `i32`) operations, I/O, and typed
+/// resources to 32-bit, lowers SM 6.6 -> SM 6.5 (DXIL 1.5), and replaces SM 6.6 handle ops.
 pub fn lower_native16(ll: &str) -> R<String> {
     let mut m = Module::new(ll);
     let (_, eitems, _) = entry_info(&m);
+
     if re!(r"\bhalf\b|\bi16\b").is_match(ll) {
-        let loads = re!(r"@dx\.op\.(bufferLoad|textureLoad|sample|sampleLevel|sampleGrad|sampleBias|sampleCmp|sampleCmpLevelZero|textureGather|textureGatherCmp)\.f16\(");
-        let mut lines = vec![];
+        let mut lines = Vec::with_capacity(m.lines.len());
+        let re_f16_ret = re!(r"^%dx\.types\.(ResRet|CBufRet)\.f16 = type");
+        let re_i16_ret = re!(r"^%dx\.types\.(ResRet|CBufRet)\.i16 = type");
+        let re_decl_16 = re!(r"^declare .*@dx\.op\.[\w.]+\.(f16|i16)\(");
+        let re_fpext = re!(r"^(\s*%[\w.]+)\s*=\s*fpext\s+half\s+(%[\w.]+|0xH[0-9A-Fa-f]+|[-+0-9.eE]+)\s+to\s+float(.*)$");
+        let re_fptrunc = re!(r"^(\s*%[\w.]+)\s*=\s*fptrunc\s+float\s+(%[\w.]+|0x[0-9A-Fa-f]+|[-+0-9.eE]+)\s+to\s+half(.*)$");
+        let re_sext16 = re!(r"^(\s*%[\w.]+)\s*=\s*sext\s+i16\s+(%[\w.]+|-?\d+)\s+to\s+i32(.*)$");
+        let re_zext16 = re!(r"^(\s*%[\w.]+)\s*=\s*zext\s+i16\s+(%[\w.]+|-?\d+)\s+to\s+i32(.*)$");
+        let re_trunc16 = re!(r"^(\s*%[\w.]+)\s*=\s*trunc\s+i32\s+(%[\w.]+|-?\d+)\s+to\s+i16(.*)$");
+        let re_sext16_64 = re!(r"^(\s*%[\w.]+)\s*=\s*sext\s+i16\s+(%[\w.]+|-?\d+)\s+to\s+i64(.*)$");
+        let re_zext16_64 = re!(r"^(\s*%[\w.]+)\s*=\s*zext\s+i16\s+(%[\w.]+|-?\d+)\s+to\s+i64(.*)$");
+
         for ln in &m.lines {
-            if ln.starts_with("%dx.types.ResRet.f16 = type") || re!(r"^declare .*@dx\.op\.\w+\.f16\(").is_match(ln) {
-                continue; // replaced by the f32 forms below
+            if re_f16_ret.is_match(ln) || re_i16_ret.is_match(ln) || re_decl_16.is_match(ln) {
+                continue;
             }
-            let ln = if let Some(c) = re!(r"^(\s*%[\w.]+) = fpext half (%[\w.]+) to float(.*)$").captures(ln) {
-                format!("{} = fmul float {}, 1.000000e+00{}", &c[1], &c[2], &c[3])
-            } else {
-                let mut l = loads.replace_all(ln, "@dx.op.${1}.f32(").into_owned();
-                l = l.replace("%dx.types.ResRet.f16", "%dx.types.ResRet.f32");
-                // Typed resource element type F16 (8) -> F32 (9) in handle annotations: props word 1, low byte.
-                l = re!(r"%dx\.types\.ResourceProperties \{ i32 (\d+), i32 (\d+) \}")
-                    .replace_all(&l, |c: &regex::Captures| {
-                        let w: i64 = c[2].parse().unwrap();
-                        format!("%dx.types.ResourceProperties {{ i32 {}, i32 {} }}", &c[1], if w & 0xff == 8 { w + 1 } else { w })
-                    })
-                    .into_owned();
-                // Resource struct type bodies: <N x half> / half -> float (the type names keep "half").
-                if let Some(c) = re!(r#"^(%"?class\.[^=]+ = type )(.*)$"#).captures(&l) {
-                    l = format!("{}{}", &c[1], re!(r"\bhalf\b").replace_all(&c[2], "float"));
+            if let Some(c) = re_fpext.captures(ln) {
+                lines.push(format!("{} = fmul float {}, 1.000000e+00{}", &c[1], &c[2], &c[3]));
+                continue;
+            }
+            if let Some(c) = re_fptrunc.captures(ln) {
+                lines.push(format!("{} = fmul float {}, 1.000000e+00{}", &c[1], &c[2], &c[3]));
+                continue;
+            }
+            if let Some(c) = re_sext16.captures(ln) {
+                lines.push(format!("{} = add i32 {}, 0{}", &c[1], &c[2], &c[3]));
+                continue;
+            }
+            if let Some(c) = re_zext16.captures(ln) {
+                lines.push(format!("{} = and i32 {}, 65535{}", &c[1], &c[2], &c[3]));
+                continue;
+            }
+            if let Some(c) = re_trunc16.captures(ln) {
+                lines.push(format!("{} = and i32 {}, 65535{}", &c[1], &c[2], &c[3]));
+                continue;
+            }
+            if let Some(c) = re_sext16_64.captures(ln) {
+                lines.push(format!("{} = sext i32 {} to i64{}", &c[1], &c[2], &c[3]));
+                continue;
+            }
+            if let Some(c) = re_zext16_64.captures(ln) {
+                lines.push(format!("{} = zext i32 {} to i64{}", &c[1], &c[2], &c[3]));
+                continue;
+            }
+
+            let mut l = ln.clone();
+            // 1. Replace DXIL intrinsic suffixes .f16 -> .f32 and .i16 -> .i32
+            l = re!(r"(@dx\.op\.[\w.]+)\.f16\(").replace_all(&l, "${1}.f32(").into_owned();
+            l = re!(r"(@dx\.op\.[\w.]+)\.i16\(").replace_all(&l, "${1}.i32(").into_owned();
+            // 2. Replace ResRet/CBufRet struct types
+            l = l.replace("%dx.types.ResRet.f16", "%dx.types.ResRet.f32");
+            l = l.replace("%dx.types.CBufRet.f16", "%dx.types.CBufRet.f32");
+            l = l.replace("%dx.types.ResRet.i16", "%dx.types.ResRet.i32");
+            l = l.replace("%dx.types.CBufRet.i16", "%dx.types.CBufRet.i32");
+            // 3. Replace resource handle annotation component types:
+            //    F16(8)->F32(9), I16(2)->I32(4), U16(3)->U32(5)
+            l = re!(r"%dx\.types\.ResourceProperties \{ i32 (\d+), i32 (\d+) \}")
+                .replace_all(&l, |c: &regex::Captures| {
+                    let w: i64 = c[2].parse().unwrap();
+                    let lo = w & 0xff;
+                    let new_lo = match lo {
+                        8 => 9,
+                        2 => 4,
+                        3 => 5,
+                        _ => lo,
+                    };
+                    format!(
+                        "%dx.types.ResourceProperties {{ i32 {}, i32 {} }}",
+                        &c[1],
+                        (w & !0xff) | new_lo
+                    )
+                })
+                .into_owned();
+            // 4. Replace remaining `half` -> `float` and `i16` -> `i32` types (preserve metadata & type names)
+            if !l.starts_with('!') && !l.starts_with("target ") && !l.starts_with("source_filename") {
+                if let Some(c) = re!(r#"^(%"?[\w."<>, ]+"?\s*=\s*type\s+)(.*)$"#).captures(&l) {
+                    let body = re!(r"\bhalf\b").replace_all(&c[2], "float");
+                    let body = re!(r"\bi16\b").replace_all(&body, "i32");
+                    l = format!("{}{}", &c[1], body);
+                } else {
+                    l = re!(r"\bhalf\b").replace_all(&l, "float").into_owned();
+                    l = re!(r"\bi16\b").replace_all(&l, "i32").into_owned();
                 }
-                l
-            };
-            lines.push(ln);
+            }
+            lines.push(l);
         }
+
         m.lines = lines;
         m.md = parse_md(&m.lines);
-        // Resource metadata: element type tag {0, 8 (F16)} -> {0, 9 (F32)} on SRV/UAV entries, in file order.
-        let order: Vec<(i64, String)> = m.lines.iter()
+
+        // Update resource metadata element type tags: F16(8)->F32(9), I16(2)->I32(4), U16(3)->U32(5)
+        let order: Vec<(i64, String)> = m
+            .lines
+            .iter()
             .filter_map(|ln| re!(r"^!(\d+) = (.*)$").captures(ln).map(|c| (c[1].parse().unwrap(), c[2].to_string())))
             .collect();
         for (i, body) in order {
             if let Some(c) = re!(r"^!\{i32 \d+, .*, !(\d+)\}$").captures(&body) {
                 let tag: i64 = c[1].parse().unwrap();
-                if body.contains("undef") && m.md.get(&tag).map(String::as_str) == Some("!{i32 0, i32 8}") {
-                    let new = m.add_md("!{i32 0, i32 9}");
-                    m.set_md(i, &format!("{}!{new}}}", &body[..body.rfind('!').unwrap()]))?;
+                if body.contains("undef") {
+                    match m.md.get(&tag).map(String::as_str) {
+                        Some("!{i32 0, i32 8}") => {
+                            let new = m.add_md("!{i32 0, i32 9}");
+                            m.set_md(i, &format!("{}!{new}}}", &body[..body.rfind('!').unwrap()]))?;
+                        }
+                        Some("!{i32 0, i32 2}") => {
+                            let new = m.add_md("!{i32 0, i32 4}");
+                            m.set_md(i, &format!("{}!{new}}}", &body[..body.rfind('!').unwrap()]))?;
+                        }
+                        Some("!{i32 0, i32 3}") => {
+                            let new = m.add_md("!{i32 0, i32 5}");
+                            m.set_md(i, &format!("{}!{new}}}", &body[..body.rfind('!').unwrap()]))?;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
-        // Shader flags: no longer uses native low precision (0x20).
+
+        // Clear NativeLowPrecision (0x20) and Native16BitOps (0x40000) in shader flags
         let props_ref = md_ref(&eitems[4]).unwrap();
         let mut props = m.items_of(&eitems[4]);
         let mut k = 0;
         while k + 1 < props.len() {
             if int_val(&props[k]) == 0 {
-                props[k + 1] = format!("i64 {}", int_val(&props[k + 1]) & !0x20);
+                let f = int_val(&props[k + 1]) & !(0x20 | 0x40000);
+                props[k + 1] = format!("i64 {f}");
             }
             k += 2;
         }
         m.set_md(props_ref, &format!("!{{{}}}", props.join(", ")))?;
+
         ensure_type(&mut m, "%dx.types.ResRet.f32", "{ float, float, float, float, i32 }");
+        ensure_type(&mut m, "%dx.types.CBufRet.f32", "{ float, float, float, float }");
+        ensure_type(&mut m, "%dx.types.ResRet.i32", "{ i32, i32, i32, i32, i32 }");
+        ensure_type(&mut m, "%dx.types.CBufRet.i32", "{ i32, i32, i32, i32 }");
+
+        // Ensure declarations exist for every promoted @dx.op.*.(f32|i32) intrinsic
+        let text_now = m.text();
+        let mut needed_decls: BTreeSet<(String, String)> = BTreeSet::new();
+        for c in re!(r"(?:call\s+([^\s@]+)\s+)?(@dx\.op\.[\w.]+\.(?:f32|i32))\(([^)]*)\)").captures_iter(&text_now) {
+            let ret_ty = c.get(1).map_or("void", |m| m.as_str()).to_string();
+            let fn_name = c[2].trim_start_matches('@').to_string();
+            let arg_tys = c[3]
+                .split(',')
+                .filter(|a| !a.trim().is_empty())
+                .map(|a| {
+                    let a = a.trim();
+                    a.rsplit_once(' ').map_or(a, |(t, _)| t).to_string()
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            needed_decls.insert((fn_name, format!("{ret_ty} ({arg_tys})")));
+        }
+
+        let nounwind = attr_group(&mut m, "nounwind");
+        let readonly = attr_group(&mut m, "nounwind readonly");
+        let readnone = attr_group(&mut m, "nounwind readnone");
+        for (fn_name, sig) in needed_decls {
+            let declared = Regex::new(&format!(r"(?m)^declare .*@{}\(", regex::escape(&fn_name))).unwrap();
+            if !declared.is_match(&m.text()) {
+                let (ret, args) = sig.split_once(' ').unwrap();
+                let attr = if ret == "void" {
+                    nounwind
+                } else if fn_name.contains("Load") || fn_name.contains("sample") || fn_name.contains("Gather") {
+                    readonly
+                } else {
+                    readnone
+                };
+                m.lines.push(format!("declare {ret} @{fn_name}{args} #{attr}"));
+            }
+        }
+        m.lines = drop_unused_decls(std::mem::take(&mut m.lines));
+        m.md = parse_md(&m.lines);
     }
 
-    // Turunkan Shader Model 6.6 -> 6.5 untuk semua shader yang lewat sini
+    // Lower Shader Model 6.6 -> 6.5 (DXIL 1.5)
     if let Some(sm_node) = m.named_md("dx.shaderModel") {
         let sm_id = md_ref(&sm_node).unwrap();
         let updated = m.md[&sm_id].replace("i32 6, i32 6}", "i32 6, i32 5}");
         m.set_md(sm_id, &updated)?;
     }
+    set_valver_1_5(&mut m)?;
+    lower_sm66_handles(&mut m)?;
 
-    let mut text = m.text();
-    let ops: BTreeSet<String> = re!(r"@dx\.op\.(\w+)\.f32\(").captures_iter(&text).map(|c| c[1].to_string()).collect();
-    for op in ops {
-        let declared = Regex::new(&format!(r"(?m)^declare .*@dx\.op\.{op}\.f32\(")).unwrap();
-        if LOWER16_LOADS.contains(&op.as_str()) && !declared.is_match(&text) {
-            let call = Regex::new(&format!(r"call %dx\.types\.ResRet\.f32 @dx\.op\.{op}\.f32\(([^)]*)\)")).unwrap();
-            let c = call.captures(&text).unwrap();
-            let args = c[1].split(',')
-                .map(|a| { let a = a.trim(); a.rsplit_once(' ').map_or(a, |(t, _)| t).to_string() })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let readonly = attr_group(&mut m, "nounwind readonly");
-            m.lines.push(format!("declare %dx.types.ResRet.f32 @dx.op.{op}.f32({args}) #{readonly}"));
-            text = m.text();
-        }
-    }
-    let body = re!(r"(?sm)^define void @[\w.$]+\(\) \{\n(.*?)^\}").captures(&text).unwrap()[1].to_string();
-    let left: BTreeSet<&str> = body.lines().filter(|l| re!(r"\bhalf\b|\bi16\b").is_match(l)).map(str::trim).collect();
+    let text = m.text();
+    let body = re!(r"(?sm)^define void @[\w.$]+\(\) \{\n(.*?)^\}")
+        .captures(&text)
+        .unwrap()[1]
+        .to_string();
+    let left: BTreeSet<&str> = body
+        .lines()
+        .filter(|l| re!(r"\bhalf\b|\bi16\b").is_match(l))
+        .map(str::trim)
+        .collect();
     if let Some(first) = left.iter().next() {
-        bail!("native 16-bit ops other than typed loads: {}", first.chars().take(160).collect::<String>());
+        bail!(
+            "remaining 16-bit ops: {}",
+            first.chars().take(160).collect::<String>()
+        );
     }
     Ok(text)
 }
