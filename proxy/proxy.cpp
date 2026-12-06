@@ -1,5 +1,6 @@
 // meshemu d3d12.dll proxy: emulates mesh shader pipelines on GPUs without mesh shader support.
 // ABI v7: the mesh shader runs as the vertex shader, the compute pass writes only indices (see docs/DESIGN.md).
+#include <algorithm>
 #include <cstring>
 #include <windows.h>
 #include <d3d12.h>
@@ -625,23 +626,6 @@ static bool Needs16(const D3D12_SHADER_BYTECODE* bc) {
             uint32_t major = (ver >> 4) & 0xf;
             uint32_t minor = ver & 0xf;
             if (major == 6 && minor >= 6) return true;
-        }
-    }
-    return false;
-}
-    // Cek versi shader di dalam chunk DXIL (format DXIL programVersion: nibble 4-bit major & minor)
-    const auto* b = static_cast<const uint8_t*>(bc->pShaderBytecode);
-    uint32_t parts = *reinterpret_cast<const uint32_t*>(b + 28);
-    if (32 + parts * 4 <= bc->BytecodeLength) {
-        const auto* offs = reinterpret_cast<const uint32_t*>(b + 32);
-        for (uint32_t i = 0; i < parts; ++i) {
-            uint32_t off = offs[i];
-            if (off + 16 <= bc->BytecodeLength && memcmp(b + off, "DXIL", 4) == 0) {
-                uint32_t progVer = *reinterpret_cast<const uint32_t*>(b + off + 8);
-                uint32_t major = (progVer >> 4) & 0xF;
-                uint32_t minor = progVer & 0xF;
-                if (major > 6 || (major == 6 && minor >= 6)) return true;
-            }
         }
     }
     return false;
