@@ -15,6 +15,7 @@ const PAK_MAGIC: u32 = 0x5A6F12E1;
 const ENTRY_HEADER_V11: u64 = 53; // serialized FPakEntry in front of a stored, unencrypted entry's data
 
 pub const KIND_MS: u32 = 13;
+pub const KIND_LIB: u32 = 6; // raytracing library (lib_6_x): no raster/compute stage, cannot be lowered
 pub const NEEDS_NATIVE16: u64 = 0x40000; // SFI0: D3D_SHADER_REQUIRES_NATIVE_16BIT_OPS
 
 struct Reader<'a> {
@@ -145,6 +146,11 @@ pub fn shaders(game_root: &Path) -> Result<Vec<Vec<u8>>, String> {
                 if let Some(len) = data.get(p + 24..p + 28) {
                     let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
                     if let Some(c) = data.get(p..p + len) {
+                        // Skip Raytracing Library (lib_6_x): no standard
+                        // pixel/vertex/geometry/hull/domain/compute stage to lower.
+                        if classify(c).0 == Some(KIND_LIB) {
+                            continue;
+                        }
                         out.push(c.to_vec());
                     }
                 }
